@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.12.0
+
+### Added
+- File attachments on sends: an "Add files" button on the compose form —
+  one styled button like Import CSV's, the real input hidden but
+  keyboard-reachable — opens the file picker. Several files can be picked
+  in one go, and picking again adds to the list instead of replacing it;
+  each file shows its name and size with a Remove button, duplicates of
+  files already listed are skipped, and nothing leaves the browser until
+  Send. The caps are enforced at pick time with a named reason for every
+  refusal: 10 files per message, 1.5 MB per file (D1 keeps about 2 MB in
+  one row, so the cap stays under it) and 25 MB of files per message
+  (Resend's payload ceiling is 40 MB after base64 encoding, and base64
+  inflates by a third, so 25 MB raw stays under it).
+- The JSON API takes attachments too: an optional `attachments` array on
+  `POST /send`, each entry a `filename`, a `content_type` and base64
+  `content`, under the same three caps. A send that breaks a cap is
+  refused before anything is written, and the response reports
+  `attachments_saved`.
+- Attachments are stored in the database and sent: validated files go to
+  a new `attachments` table (id, email_id, filename, content type, size,
+  the bytes as a BLOB, indexed by email_id) created by the same
+  idempotent first-use bootstrap as the other tables, inserted in batches
+  of 50 through `DB.batch`, and passed to Resend as base64 alongside the
+  message.
+- Archived attachments on `/sent`: every message that carried files shows
+  an attachment line with one download link per file and its size, backed
+  by `GET /attachments/:id` — authed like the pages (the `?token=` rides
+  in the link, the session cookie works the same), served with
+  `Content-Disposition: attachment` (an ASCII fallback name plus
+  `filename*=UTF-8''` for non-ASCII ones) and `Cache-Control: no-store`.
+- Database storage on `/usage`: a storage card under the send statistics
+  shows how much of the D1 database the archive occupies — used, free and
+  the percentage of the size limit, in MB or GB, with a meter bar that
+  turns red at 90%. D1 publishes no size API, so the figure is the
+  Worker's own measurement: the real file size when SQLite's
+  `PRAGMA page_count` and `page_size` answer, otherwise attachment bytes
+  plus a per-row text allowance.
+- A size limit set on the page: the Worker cannot tell a Free plan from a
+  Paid one, so the Usage tab gains a small "Size limit" field (the same
+  page — not a new tab). It accepts `500 MB`, `10 GB` or a bare number in
+  MB, with a floor of 1 MB and a ceiling of 10 GB (D1 caps a single
+  database at 10 GB); saving stores it in the `settings` table as
+  `db_cap_mb` — the same table that holds the default domain — the
+  percentage and free space recompute at once, and clearing the field
+  restores the default, the Workers Paid size of 10 GB. `POST /usage/cap`
+  with `{"cap":"500 MB"}` (or `{"cap":""}` to clear) does it
+  programmatically.
+
+### Fixed
+- Adding a second attachment replaced the first: a file input replaces
+  its whole selection on every pick, so each new `change` event threw
+  away the files already listed. The compose script now keeps one
+  persistent list that every pick adds to, skips files already on it,
+  and clears the input's value after absorbing a pick — so picking the
+  same file twice in a row still fires the next `change`.
+
 ## 0.11.0
 
 ### Added
