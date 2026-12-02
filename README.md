@@ -1,12 +1,14 @@
 # Outbox
 
 A single-file Cloudflare Worker that sends email through Resend from your own
-domains: a compose form (To, CC and BCC) with live HTML preview, a complete
-send history in D1 with rendered previews, whole-archive search, one-click
-CSV export and import, and a usage dashboard that reads live from Resend so
-the numbers always match the provider's. All four pages share one dashboard
-shell — sidebar navigation on desktop, a top bar on mobile — with a
-light/dark theme toggle, light by default. Optional password login; the
+domains: a compose form (To, CC and BCC) with live HTML preview and file
+attachments, a complete send history in D1 with rendered previews and
+downloadable attachments, whole-archive search, one-click CSV export and
+import, and a usage dashboard that reads live from Resend so the numbers
+always match the provider's — plus a database storage meter showing how much
+of D1 the archive occupies and how much is left. All four pages share one
+dashboard shell — sidebar navigation on desktop, a top bar on mobile — with
+a light/dark theme toggle, light by default. Optional password login; the
 sending-domain list lives in the database and is managed entirely from the
 dashboard.
 
@@ -96,13 +98,15 @@ browsers where cookies get wiped.
 | `/` | Compose form. Open as `/?token=…` when a token is set. |
 | `/login` | Password login (only active when `PASSWORD` is set). |
 | `/logout` | Clears the session cookie (the sidebar's "Log out" link). |
-| `/sent` | History, newest first, with search and an All / Sent / Failed filter; click a message to expand the full body. |
+| `/sent` | History, newest first, with search and an All / Sent / Failed filter; click a message to expand the full body, with a download link for each attachment. |
 | `/sent/export` | CSV of the full send history (the "Export CSV" link on `/sent`). |
 | `POST /sent/import` | CSV back into the archive (the "Import CSV" button on `/sent`) — adds rows, skips identical ones, never re-sends. |
-| `/usage` | Live usage dashboard, read from Resend on every load. |
+| `/usage` | Live usage dashboard, read from Resend on every load, plus the database storage meter and its Size limit field. |
 | `/domains` | The sending-domain list — add, remove, set the default. |
-| `POST /send` | JSON API. Token in the `X-Auth-Token` header, or the session cookie. |
+| `POST /send` | JSON API. Token in the `X-Auth-Token` header, or the session cookie. Optional `attachments` array. |
+| `/attachments/:id` | Download one archived attachment (the links on `/sent`). |
 | `POST /usage/sync` | Refresh delivery details for the 25 most recent sends. |
+| `POST /usage/cap` | Set the database size limit shown on `/usage`: `{"cap":"500 MB"}` — `""` restores the default. |
 | `POST /domains/add` | Add a sending domain: `{"domain":"example.com"}`. |
 | `POST /domains/remove` | Remove one — the last remaining domain is refused. |
 | `POST /domains/default` | Mark a domain as the default. |
@@ -134,6 +138,18 @@ will — in a sandboxed frame, so scripts never run. *Back to editing*
 returns to the source; toggling the HTML checkbox re-renders the preview
 live. The preview also works for plain text (shown as it will arrive).
 
+**Add files** under the message box attaches files to the send. One click
+opens the file picker; several files can be picked in one go, and picking
+again adds to the list instead of replacing it, so files gathered across
+several picks all ride along. Each file shows its name and size with a
+Remove button, duplicates of files already listed are skipped, and a file
+that breaks a cap is refused on the spot with the reason — the caps are 10
+files per message, 1.5 MB per file (D1 keeps about 2 MB in one row, so the
+cap stays under it) and 25 MB of files per message (Resend's ceiling is 40
+MB after base64 encoding, and base64 inflates by a third, so 25 MB raw
+stays under it). Sent files are stored with the message in D1 and appear
+on `/sent` with a download link each.
+
 Programmatic use — `text`, `html`, or both (both = HTML with a plain-text
 fallback part, which is friendliest to spam filters):
 
@@ -151,14 +167,43 @@ on your list is rejected with a 400 naming the allowed domains. Optional
 validation — and are omitted from the payload entirely when empty. The
 50-recipient cap counts To, CC and BCC together.
 
-The `/usage` dashboard pulls the most recent sends straight from Resend's own
-records, so its counts agree with Resend's dashboard even for emails sent
-before the history feature existed — those get back-filled into `/sent` on
-the first visit. On `/sent`, HTML messages display as the rendered preview
-automatically, with the raw source collapsed under a *Source* drop-down.
-The **Export CSV** link on `/sent` downloads the whole archive — successes
-and failures both — as `outbox-export-<date>.csv`, Excel- and Sheets-safe
-(RFC 4180 quoting, UTF-8 BOM, CRLF).
+`attachments` in the JSON carries files — an array of objects, each with
+a `filename`, a `content_type` and base64-encoded `content`:
+
+```
+curl -X POST https://outbox.<username>.workers.dev/send \
+  -H "Content-Type: application/json" \
+  -d '{"to":"name@example.com","subject":"Report",
+       "text":"The report is attached.",
+       "attachments":[{"filename":"report.pdf",
+                       "content_type":"application/pdf",
+                       "content":"JVBERi0xLjcK..."}]}'
+```
+
+The same three caps apply — 10 files, 1.5 MB per file, 25 MB decoded in
+total — and a send that breaks one is refused before anything is stored.
+The response's `attachments_saved` field counts what was stored.
+
+The `/usage` dashboard pulls the most recent sends straight from Resend's
+own records, so its counts agree with Resend's dashboard even for emails
+sent before the history feature existed — those get back-filled into
+`/sent` on the first visit. On `/sent`, HTML messages display as the
+rendered preview automatically, with the raw source collapsed under a
+*Source* drop-down. The **Export CSV** link on `/sent` downloads the whole
+archive — successes and failures both — as `outbox-export-<date>.csv`,
+Excel- and Sheets-safe (RFC 4180 quoting, UTF-8 BOM, CRLF).
+
+The same page also shows the database itself: how much of D1 the archive
+occupies — attachments plus the text rows, or the real file size when
+SQLite's `PRAGMA page_count` and `page_size` answer — measured against a
+size limit and shown as used, free and the percentage of the cap, in MB
+or GB, with a meter that turns red at 90%. The limit defaults to the
+Workers Paid database size of 10 GB; because the Worker cannot tell which
+plan you're on, a small **Size limit** field on the same page sets it —
+type `500 MB` on the Free plan, or `10 GB`, or a bare number in MB — and
+the percentage and free space recompute at once. Clearing the field
+restores the default. The value lives in the `settings` table next to the
+default domain, so it survives redeploys without any variable.
 
 Search on `/sent` covers the entire archive — not just the newest 200 shown
 by default. The box matches case-insensitively against subject, body, To,
@@ -196,6 +241,19 @@ sanitized and the domain checked against the stored list; Resend's response
 is passed through — a 401 means a bad key, a 403 usually means the domain
 isn't verified in Resend yet.
 
+**Attachments.** Files are capped and validated before anything is
+written — 10 per message, 1.5 MB per file, 25 MB decoded in total — then
+stored in the `attachments` table beside the message row (filename,
+content type, size, the bytes as a BLOB, indexed by email) in batches of
+50 through `DB.batch`, and passed to Resend as base64. The table is
+created by the same first-use bootstrap as the rest of the schema, so
+existing databases pick it up without a manual migration. Downloads go
+through `GET /attachments/:id`, authed like the pages, served with a
+UTF-8-safe `Content-Disposition` and no caching. Attachment bytes count
+toward the storage figure on `/usage`; the CSV export and import carry no
+attachment contents — the export keeps its 14 columns, so an
+export/import round-trip restores the history but not the files.
+
 **Domains.** The sending-domain list is a D1 table, edited only at
 `/domains` — environment variables are never consulted. Add and remove as
 you like; the default is whichever domain you mark with *Set default*
@@ -220,12 +278,12 @@ use (`CREATE TABLE IF NOT EXISTS`, so it never touches existing data), the
 `delivery_status`, `content_type`, `cc_addresses` and `bcc_addresses`
 columns are added by `ALTER TABLE` migrations whose "duplicate column"
 errors are expected and swallowed, and the same first-use bootstrap creates
-the `domains` and `settings` tables. DB writes are wrapped so a logging
-failure never turns a delivered email into an error: the form shows a
-"could not save to history" warning instead. When both `text` and `html`
-are sent, the HTML part is what gets archived. The whole table exports as
-CSV from `/sent/export`, authed like the pages so the `?token=` travels
-with the link — and imports back the same way at `/sent/import`: a
+the `domains`, `settings` and `attachments` tables. DB writes are wrapped
+so a logging failure never turns a delivered email into an error: the form
+shows a "could not save to history" warning instead. When both `text` and
+`html` are sent, the HTML part is what gets archived. The whole table
+exports as CSV from `/sent/export`, authed like the pages so the `?token=`
+travels with the link — and imports back the same way at `/sent/import`: a
 multipart upload parsed with the same RFC 4180 rules, validated against
 the export's 14-column header, and written in batches of 50 through
 `DB.batch`. Duplicate protection compares each row's full content —
@@ -247,7 +305,10 @@ reconciliation is best-effort and never blocks the page. If Resend is
 unreachable, the page falls back to D1 stats with a red warning naming the
 data source. The response shape is handled defensively (`{"data": [...]}` 
 or a bare array); if Resend changes it, `/usage` degrades to the fallback
-rather than breaking.
+rather than breaking. The storage card is the one number that comes from
+D1 rather than Resend: the archive's size against the limit stored in
+`settings` — 10 GB by default, settable on the page — shown used, free and
+as a percentage, with the meter turning red at 90%.
 
 **Previews.** Both the compose-page preview and the `/sent` history preview
 use an iframe with an empty `sandbox` attribute — scripts, forms and
@@ -359,6 +420,17 @@ block: its auto-submit is one inline `onchange` attribute.
     under a fresh id while the rest are skipped. Try a non-CSV file or a
     renamed column header: refused with a message before anything is
     written, and nothing ever re-sends.
+16. Press **Add files** on the compose form and pick two files: both land
+    in the list with their sizes; pick one of them again — it is skipped
+    as a duplicate, and the first stays put; **Remove** takes a file back
+    out. Attach one and send: the email arrives carrying it, `/sent`
+    shows it on the message, and the download link saves the original
+    bytes.
+17. On `/usage`, the storage line reads used, percentage and free against
+    the size limit. Type `500 MB` into **Size limit** and save — the
+    percentage jumps and the free space shrinks; a bare number counts as
+    MB; clearing the field restores the 10 GB default. Try adding a file
+    over 1.5 MB: refused at pick time with the reason.
 
 ---
 
@@ -389,18 +461,29 @@ block: its auto-submit is one inline `onchange` attribute.
   anything. The whole table ships in one response, so a very large history
   could hit D1's response-size cap; imports are capped the same way at
   25 MB per file — split larger exports before bringing them back.
+- Attachments are capped at 10 files, 1.5 MB each and 25 MB decoded per
+  message — the per-file ceiling is what D1 stores in one row, the total
+  Resend's 40 MB payload after base64. Files live in the database only:
+  the CSV export keeps its 14 columns and carries no attachment contents,
+  so an export/import round-trip restores the history but not the files.
 - Import accepts only Outbox's own export format — the same 14 column
   names, header row required. Migrations from other tools mean reworking
   the file into that shape first.
 - `/usage` shows the **100 most recent** sends Resend has on record; older
   history is not included (the page says so when it applies). Each page
   view costs one Resend API read, which counts against their rate limits.
+- D1 publishes no size API, so the storage figure on `/usage` is the
+  Worker's own measurement — the real file size when `PRAGMA page_count`
+  and `page_size` answer, an estimate of attachment bytes plus a per-row
+  text allowance otherwise. The default cap is the Workers Paid limit of
+  10 GB; on the Free plan (500 MB) set **Size limit** on the Usage tab,
+  or the percentage reads far lower than reality.
 - "Rejected (worker log)" only counts failures *this worker* saw. If the
   same key is used by other apps, their sends appear in the Resend numbers
   but their failures are invisible here.
-- No attachments, no templates, no rich-text editor — HTML is written by
-  hand, and nothing sanitizes what you send (it's your own content going
-  to your own recipients). `Reply-To` is a single address.
+- No templates, no rich-text editor — HTML is written by hand, and
+  nothing sanitizes what you send (it's your own content going to your own
+  recipients). `Reply-To` is a single address.
 - When both `text` and `html` are sent, only the HTML part is archived.
 - At most 50 recipients per send — To, CC and BCC counted together.
 - Resend's free plan allows 100 emails/day; the "Last 24 hours" card on
