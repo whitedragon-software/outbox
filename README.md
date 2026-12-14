@@ -2,13 +2,15 @@
 
 A single-file Cloudflare Worker that sends email through Resend from your own
 domains: a compose form (To, CC and BCC) with live HTML preview and file
-attachments, a complete send history in D1 with rendered previews and
-downloadable attachments, whole-archive search, one-click CSV export and
-import, and a usage dashboard that reads live from Resend so the numbers
-always match the provider's — plus a database storage meter showing how much
-of D1 the archive occupies and how much is left. All four pages share one
-dashboard shell — sidebar navigation on desktop, a top bar on mobile — with
-a light/dark theme toggle, light by default. Optional password login; the
+attachments of any type, a complete send history in D1 with rendered previews
+and downloadable attachments, whole-archive search, one-click CSV export and
+import, an Automation tab — mailing lists plus scheduled sends ("every
+Wednesday at 09:00, my timezone") fired by a Cloudflare cron trigger — and a
+usage dashboard that reads live from Resend so the numbers always match the
+provider's, with a database storage meter showing how much of D1 the archive
+occupies and how much is left. All five pages share one redesigned dashboard
+shell — sidebar navigation on desktop, a top bar on mobile — with a
+light/dark theme toggle, light by default. Optional password login; the
 sending-domain list lives in the database and is managed entirely from the
 dashboard.
 
@@ -34,9 +36,12 @@ Database → Create, the name is up to you — and connect it there: open the
 Worker's Settings → Bindings, add a D1 binding named `DB`, and point it at
 that database. The binding name must be `DB`; the database itself can be
 called anything. Under the same Settings, add the `RESEND_KEY` secret and,
-optionally, a `PASSWORD` secret (login screen). Deploy, open the Worker's
-URL, go to **Domains**, and add your first sending domain. Done — no
-config file, no CLI. The free tier is enough.
+optionally, a `PASSWORD` secret (login screen). For the Automation tab,
+add a cron trigger on the same page: Settings → Trigger events → Cron
+triggers, and add `* * * * *` (every minute — the scheduled-send engine
+checks its schedules on each tick). Deploy, open the Worker's URL, go to
+**Domains**, and add your first sending domain. Done — no config file, no
+CLI. The free tier is enough.
 
 Or deploy from the command line with a `wrangler.jsonc` (comments allowed):
 
@@ -51,7 +56,10 @@ Or deploy from the command line with a `wrangler.jsonc` (comments allowed):
       "database_name": "outbox",     // the database's name as it was created
       "database_id": "00000000-0000-0000-0000-000000000000"  // replace with yours: npx wrangler d1 list
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["* * * * *"]           // fires the Automation engine every minute
+  }
 }
 ```
 
@@ -70,9 +78,12 @@ npx wrangler secret put PASSWORD   # optional
 npx wrangler deploy
 ```
 
-Wrangler picks up `wrangler.jsonc` automatically — no flag needed. If you
-ever have both a `wrangler.toml` and a `wrangler.jsonc` in the folder,
-delete one, or Wrangler will complain about the ambiguity.
+Wrangler picks up `wrangler.jsonc` automatically — no flag needed. The
+config's `triggers.crons` entry registers the every-minute cron trigger the
+Automation tab needs; a dashboard-only deploy registers it through
+Settings → Trigger events instead. If you ever have both a `wrangler.toml`
+and a `wrangler.jsonc` in the folder, delete one, or Wrangler will complain
+about the ambiguity.
 
 Every domain you add must also be verified in Resend (its dashboard,
 Domains tab), or sends from it fail.
@@ -111,6 +122,16 @@ browsers where cookies get wiped.
 | `POST /sent/import` | CSV back into the archive (the "Import CSV" button on `/sent`) — adds rows, skips identical ones, never re-sends. |
 | `/usage` | Live usage dashboard, read from Resend on every load, plus the database storage meter and its Size limit field. |
 | `/domains` | The sending-domain list — add, remove, set the default. |
+| `/automation` | Mailing lists and scheduled sends — create lists, manage members, set up daily / weekly / monthly sends, run one now, pause or delete. |
+| `POST /lists/add` | Create a mailing list: `{"name":"Weekly Digest"}`. |
+| `POST /lists/remove` | Delete a list and its members — refused while a schedule still targets it. |
+| `POST /lists/members/add` | Bulk-add members: `{"list_id":1,"emails":"a@b.com, c@d.com"}` (commas, semicolons or newlines). |
+| `POST /lists/members/remove` | Remove one member by row id. |
+| `/lists/:id/export` | CSV of one list's members (the "Export CSV" link). |
+| `POST /automation/add` | Create a scheduled send (name, recipients, subject, body, from fields, schedule). |
+| `POST /automation/update` | Edit one — the full form, or just `{"id":1,"active":0}` to pause. |
+| `POST /automation/remove` | Delete a scheduled send. |
+| `POST /automation/run` | Run one right now — a manual test send that never disturbs the schedule. |
 | `POST /send` | JSON API. Token in the `X-Auth-Token` header, or the session cookie. Optional `attachments` array. |
 | `/attachments/:id` | Download one archived attachment (the links on `/sent`). |
 | `POST /usage/sync` | Refresh delivery details for the 25 most recent sends. |
@@ -257,6 +278,61 @@ with a reason for every rejection. Clicking the button opens the file
 picker directly and picking a file submits at once: one click end to end,
 with a single inline `onchange` as the only JavaScript.
 
+## Automation
+
+The **Automation** tab is two tools on one page: mailing lists and
+scheduled sends. Everything is stored in D1 next to the rest of the
+archive; nothing here is configured through environment variables.
+
+**Mailing lists** sit in the top card. Create one with a name, then open
+it and paste members in — commas, semicolons or newlines all work, and
+the result line counts what was added, skipped as a duplicate, or
+refused as invalid (up to 500 members per list, duplicates never
+inserted twice). Each member row has a Remove button, and **Export CSV**
+downloads the list as `email` plus `added_at`. Deleting a list is
+refused while any scheduled send still targets it — retarget or delete
+those first.
+
+**Scheduled sends** are the bottom card. A schedule has a name, a
+message (plain text or HTML), sender fields (name, local part, domain —
+the same list the compose form uses — and an optional Reply-To), an
+audience (a mailing list, or up to 50 custom addresses), and the
+schedule itself: **Daily**, **Weekly** (with a weekday picker) or
+**Monthly** (day 1–28, safe in every month), a time of day, and a
+timezone — the dropdown offers the common zones and the form preselects
+your browser's own. "Every Wednesday at 09:00, Asia/Shanghai" is a
+weekly schedule with Wednesday and 09:00 picked. New schedules start
+**Active**; the checkbox turns one off before it ever runs.
+
+Each schedule row shows the summary ("Every Wednesday at 09:00
+(Asia/Shanghai)"), its audience, the **next run** computed from the
+current time in the schedule's own zone, and the last result (sent /
+failed counts, or the error Resend returned). The row buttons:
+**Run now** sends immediately — a manual test that does not touch the
+schedule's rhythm — **Pause**/**Resume** flips the Active flag without
+touching anything else, **Edit** loads the schedule back into the form
+above (Save changes / Cancel edit), and **Delete** removes it after a
+confirmation.
+
+**Making it fire needs one cron trigger.** The engine runs in the
+Worker's `scheduled()` handler and expects to be woken every minute:
+`* * * * *` in the dashboard's cron triggers, or the `triggers.crons`
+entry in `wrangler.jsonc`. On each tick every active schedule is checked
+against the wall clock **in its own timezone** (day-of-week rules and
+the minute both evaluated locally, so DST is handled by the zone
+itself); the ones whose minute has arrived send. Each occurrence fires
+**exactly once** — the tick claims the occurrence in D1 before sending,
+so overlapping ticks or a second trigger cannot double-send. Recipients
+go out in batches of 50 (Resend's per-message cap), every batch is
+logged in D1 like a normal send and marked **Scheduled** on `/sent`,
+and the schedule row records the outcome. If the Worker is down at the
+scheduled minute and comes back later the same day, the send still goes
+out late; a whole day missed is skipped, not queued.
+
+The export/import of the send history keeps its 14 columns — the
+"Scheduled" marker lives in a `source` column outside the CSV
+round-trip, so old exports still import cleanly.
+
 ---
 
 ## How it works
@@ -349,20 +425,43 @@ D1 rather than Resend: the archive's size against the limit stored in
 `settings` — 10 GB by default, settable on the page — shown used, free and
 as a percentage, with the meter turning red at 90%.
 
+**Automation.** Lists, members and schedules live in their own D1
+tables (`lists`, `list_members`, `automations`) created by the same
+first-use bootstrap as the rest of the schema. The cron handler reads
+every active automation, computes the current date and time in the
+schedule's timezone through `Intl` (Workers ship full ICU, so any IANA
+zone works and DST follows the zone), and when today matches the day
+rule and the scheduled minute has arrived, claims the occurrence key
+(`dateTHH:MM`) with a conditional `UPDATE` — the claim is the
+double-send guard — and calls Resend in 50-recipient batches, logging
+each batch through the same writer the compose form uses, tagged
+`source = "automation"`. Run-now reuses the identical send path but
+deliberately leaves the occurrence key alone. Validation on add/update
+mirrors the compose rules: recipient format and caps, sender domain
+against the stored list, Reply-To format, weekday 0–6, month-day 1–28,
+`HH:MM` 24-hour time, and the timezone checked through `Intl` itself.
+
 **Previews.** Both the compose-page preview and the `/sent` history preview
 use an iframe with an empty `sandbox` attribute — scripts, forms and
 navigation inside the message cannot run. The message body is also
 HTML-escaped everywhere it appears outside those frames. Preview panes stay
 white in both themes: that is how the recipient sees the message.
 
-**Pages.** All four pages share one dashboard shell: sidebar navigation on
-desktop (current page highlighted, configured domains shown at the bottom)
-that collapses into a sticky top bar with tab navigation below 860 px, plus
-a light/dark theme toggle — light is the default, the choice is remembered
-per browser in localStorage, and the system color-scheme preference is
-deliberately not auto-detected. Everything is inline in the same file — no
+**Pages.** All five pages share one redesigned dashboard shell: sidebar
+navigation on desktop (current page highlighted in a soft accent tint,
+configured domains shown at the bottom) that collapses into a sticky top
+bar with tab navigation below 860 px, plus a light/dark theme toggle —
+light is the default, the choice is remembered per browser in localStorage,
+and the system color-scheme preference is deliberately not auto-detected.
+The 0.13.0 restyle runs the whole dashboard through one new design system:
+an indigo accent replaces the black-on-white look, cards, buttons and
+inputs share one radius and spacing scale, focus rings and hover states are
+consistent, status pills are tinted, the chart and meter use the accent,
+dark mode gets a richer palette, and everything respects
+`prefers-reduced-motion`. Everything is inline in the same file — no
 external assets, no client-side dependencies; the icons are inline SVG.
-Inline scripts read `DOMAINS` and `TOKEN` from Worker-side interpolations.
+Inline scripts read `DOMAINS`, `TOKEN`, `AUTOS` and the timezone list from
+Worker-side interpolations.
 
 ---
 
@@ -390,13 +489,14 @@ for f in .page*.mjs; do node --check "$f"; done
 rm -f .page*.mjs
 ```
 
-There are four inline scripts: the shared theme script (it also drives the
-login page's toggle — the login form itself is plain HTML, no script), the
-compose script, the usage script and the domains script. The `${...}`
-substitutions (`DOMAINS`, `TOKEN`) are Worker-side interpolations —
-runtime-valid but invalid standalone JavaScript — so the extraction
-replaces them with `null` before checking. The import form adds no script
-block: its auto-submit is one inline `onchange` attribute.
+There are five inline scripts: the shared theme script (it also drives the
+login page's toggle — the login form itself is plain HTML, no script of its
+own), the compose script, the automation script, the domains script and the
+usage script. The `${...}`
+substitutions (`DOMAINS`, `TOKEN`, `AUTOS`, `BLOCKED`) are Worker-side
+interpolations — runtime-valid but invalid standalone JavaScript — so the
+extraction replaces them with `null` before checking. The import form adds
+no script block: its auto-submit is one inline `onchange` attribute.
 
 ---
 
@@ -482,6 +582,25 @@ block: its auto-submit is one inline `onchange` attribute.
     lands you on the page you asked for — and reloading it, or visiting
     any other tab, keeps you signed in instead of bouncing back to the
     login screen.
+20. On **Automation**, create a list ("Weekly Digest"), open it and paste
+    `a@example.com, b@example.com, not-an-email` — two members land, the
+    invalid one is named; paste them again — the duplicates are skipped,
+    the count stays. Export CSV downloads the members; Remove takes a row
+    out; Delete list works while nothing targets it.
+21. Still on **Automation**, set up a schedule: pick the list, type a
+    subject and a message, leave Weekly + Wednesday + 09:00, keep your
+    timezone preselected. The row appears with "Every Wednesday at 09:00
+    (...)", a next-run line and "Never run yet." Press **Run now** — the
+    status line reports the send, `/sent` shows the message marked
+    Scheduled, and the row's last-run line updates.
+22. Add the `* * * * *` cron trigger (or deploy with `triggers.crons`),
+    wait for the scheduled minute: the send fires once — and only once,
+    even if you watch another tick go by. Pause the schedule, wait
+    through a Wednesday: nothing sends; Resume brings it back.
+23. Try a second schedule targeting **Custom addresses** (up to 50) and
+    a monthly one on day 15 — the summaries read "Monthly on day 15 at
+    ..." and each row keeps its own next-run line. Deleting the list a
+    schedule targets is refused with a count of the schedules involved.
 
 ---
 
@@ -543,6 +662,24 @@ block: its auto-submit is one inline `onchange` attribute.
 - Resend's free plan allows 100 emails/day; the "Last 24 hours" card on
   `/usage` is the number to watch. D1 free-tier row limits are far above
   personal-mail volume.
+- Automation needs the `* * * * *` cron trigger: without it, schedules
+  sit idle forever (the page says nothing about the trigger — check
+  Settings → Trigger events if nothing fires). A tick checks every
+  active schedule, so each minute costs one small D1 read even when
+  nothing is due. If the Worker misses the whole scheduled day (deploy
+  downtime), that occurrence is skipped, not queued; a schedule can
+  also fire late the same day if the Worker returns before midnight in
+  its own zone.
+- Scheduled sends carry no attachments, no per-recipient customization
+  and no open/click tracking — the message is sent verbatim to every
+  member of the chosen list (or the custom address set), in batches of
+  50. Lists cap at 500 members, so one run sends at most 10 messages.
+- Run-now is a manual send: it does not claim or skip the schedule's
+  own occurrence, so on a scheduled day a run-now plus the automatic
+  tick means the audience receives the message twice by design.
+- Deleting a mailing list is refused while a schedule targets it; a
+  schedule whose list is somehow gone (row deleted out-of-band) fails
+  its runs with "Mailing list is empty" until retargeted or deleted.
 - History, stats and the domain list reflect one database per environment:
   `wrangler dev` writes to the local D1 copy, production to the remote one.
   Sends made in dev do not appear in the deployed `/sent` (they still show
