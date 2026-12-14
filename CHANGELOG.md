@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.13.0
+
+### Added
+- An **Automation** tab — the dashboard's fifth page — with mailing lists
+  and scheduled sends on one page.
+- Mailing lists: named recipient groups in D1 (`lists` + `list_members`).
+  Create, delete (refused while a schedule still targets the list), bulk
+  add members by pasting commas, semicolons or newlines — valid addresses
+  are inserted, duplicates skipped, invalid ones reported back with the
+  count of each — remove members one by one, and export a list's members
+  as CSV through `GET /lists/:id/export` (authed like the pages, so the
+  `?token=` rides in the link). 500 members per list; duplicates never
+  insert twice (`INSERT OR IGNORE`, with the added/duplicate split
+  reported).
+- Scheduled sends: a named message (plain text or HTML) with the same
+  sender fields as the compose form (name, local part, domain from the
+  stored list, optional Reply-To), an audience — a mailing list or up to
+  50 custom addresses — and a schedule: **Daily**, **Weekly** with a
+  weekday picker (the user's "every Wednesday" case: Wednesday + a time)
+  or **Monthly** on day 1–28, a `HH:MM` time and an IANA timezone with a
+  curated dropdown that preselects the browser's own zone. Schedules are
+  **Active** by default and can be paused, resumed, edited (the form
+  reloads the stored values), deleted or run on demand — **Run now** is a
+  manual send that never disturbs the schedule's rhythm. Every row shows
+  the schedule summary, its audience with member count, the next run
+  computed in the schedule's own timezone, and the last result (sent /
+  failed counts or Resend's error).
+- A cron-driven sending engine: the Worker gains a `scheduled()` handler
+  meant to be paired with a `* * * * *` trigger (documented for both the
+  dashboard flow — Settings → Trigger events — and `wrangler.jsonc`'s
+  new `triggers.crons` entry). On each tick it reads the active
+  automations, evaluates each schedule against the wall clock **in its
+  own timezone** via `Intl` (any IANA zone; DST follows the zone), and
+  fires the ones whose minute has arrived. Each occurrence is claimed
+  with a conditional `UPDATE` on an occurrence key (`dateTHH:MM`) before
+  sending, so overlapping ticks or duplicate triggers cannot double-send
+  (verified in tests: the second tick in the same minute sends nothing).
+  Recipients go out in batches of 50 — Resend's per-message cap — every
+  batch is logged like a normal send, and the schedule records
+  last_status / last_error / last_sent / last_failed / run_count. A day
+  missed entirely is skipped, not queued; a Worker returning later the
+  same day still sends late.
+- A `source` column on the emails table (added by the same idempotent
+  migration pattern): `compose`, `api` or `automation`. Automation sends
+  carry a **Scheduled** marker on `/sent`. The CSV export keeps its
+  14 columns, so the round-trip with older exports is unchanged.
+- `POST /automation/add`, `POST /automation/update` (full edit or a
+  partial body — `{"id":1,"active":0}` pauses), `POST /automation/remove`,
+  `POST /automation/run`, `POST /lists/add`, `POST /lists/remove`,
+  `POST /lists/members/add`, `POST /lists/members/remove`,
+  `GET /lists/:id/export` — all authed like the existing POST endpoints
+  (`X-Auth-Token` or session cookie), all validated server-side against
+  the same rules the form enforces (weekday 0–6, month-day 1–28, 24-hour
+  time, timezone checked through `Intl`, sender domain against the stored
+  list, recipient caps).
+
+### Changed
+- **The whole dashboard got a design overhaul** — every page, not a
+  reskin of one: a new indigo accent replaces the black-on-white palette,
+  with one radius/spacing scale across cards, buttons and inputs; tinted
+  active states in the sidebar (the current page is highlighted with a
+  soft accent wash instead of a solid bar); real focus rings on inputs
+  (`border + soft shadow ring` instead of the blunt outline) and
+  consistent hover/active transitions everywhere; tinted status pills,
+  an accent-colored chart and storage meter, refined stat cards with
+  uppercase labels, softer shadows; a richer dark-mode palette with
+  matching tints; and `prefers-reduced-motion` support. The layout
+  pattern is unchanged — sidebar on desktop, sticky top bar with tabs on
+  mobile — but every component inside it is lighter and more consistent.
+- The login screen rides the new design system, keeping 0.12.0's
+  show/hide password toggle and submit guard.
+- The compose form's "Add files" hint now says any file type is accepted
+  and names the zip behavior for blocked types.
+
 ## 0.12.0
 
 ### Added
