@@ -13,15 +13,132 @@ const MAX_ATTACHMENT_BYTES = 1572864;                  // 1.5 MB per file
 const MAX_ATTACHMENTS_TOTAL = 26214400;                // 25 MB raw per message
 const DEFAULT_DB_CAP_BYTES = 10 * 1024 * 1024 * 1024;  // D1 cap, Workers Paid (Free: 500 MB)
 
+// Every file extension Outbox accepts: all of them. There is no allowlist
+// or denylist of our own. What the code below handles is the blocklist
+// Resend itself enforces on SENDING (their knowledge base: "What
+// attachment types are not supported?") — a raw .js/.exe/... attachment
+// comes back with a refusal before it ever reaches a mailbox, and most
+// mailbox providers (Gmail, Outlook) block the same types at delivery.
+// The workaround every provider accepts: the exact same bytes inside a
+// zip archive. Outbox therefore wraps such files in a stored (uncompressed)
+// zip automatically — filename "script.js" travels as "script.js.zip" with
+// the original file inside — and reports the substitution back to the
+// sender. Extensions here are matched case-insensitively.
+const BLOCKED_EXTS = new Set([
+  "adp", "app", "asp", "bas", "bat", "cer", "chm", "cmd", "com", "cpl",
+  "crt", "csh", "der", "exe", "fxp", "gadget", "hlp", "hta", "inf", "ins",
+  "isp", "its", "js", "jse", "ksh", "lib", "lnk", "mad", "maf", "mag",
+  "mam", "maq", "mar", "mas", "mat", "mau", "mav", "maw", "mda", "mdb",
+  "mde", "mdt", "mdw", "mdz", "msc", "msh", "msh1", "msh2", "mshxml",
+  "msh1xml", "msh2xml", "msi", "msp", "mst", "ops", "pcd", "pif", "plg",
+  "prf", "prg", "reg", "scf", "scr", "sct", "shb", "shs", "sys", "ps1",
+  "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "tmp", "url", "vb", "vbe",
+  "vbs", "vps", "vsmacros", "vss", "vst", "vsw", "vxd", "ws", "wsc",
+  "wsf", "wsh", "xnk",
+]);
+
+function extOf(name) {
+  const m = /\.([A-Za-z0-9]{1,16})$/.exec(String(name || ""));
+  return m ? m[1].toLowerCase() : "";
+}
+
+function isBlockedType(name) {
+  return BLOCKED_EXTS.has(extOf(name));
+}
+
+// --- Minimal ZIP writer (stored entries, no dependencies) ---------------
+// Enough of the ZIP format to wrap one file: local header, data, central
+// directory record, end-of-central-directory. Entries are stored
+// uncompressed (method 0), so the archive is the original bytes plus a
+// little overhead — extraction yields the attached file byte for byte.
+
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function zipWrap(name, bytes) {
+  const nameBytes = new TextEncoder().encode(String(name));
+  const crc = crc32(bytes);
+  // MS-DOS timestamp from UTC (ZIP fields carry no zone information).
+  const now = new Date();
+  const dosTime =
+    (now.getUTCHours() << 11) | (now.getUTCMinutes() << 5) | (now.getUTCSeconds() >> 1);
+  const dosDate =
+    ((now.getUTCFullYear() - 1980) << 9) | ((now.getUTCMonth() + 1) << 5) | now.getUTCDate();
+
+  const local = new Uint8Array(30 + nameBytes.length + bytes.length);
+  const lv = new DataView(local.buffer);
+  lv.setUint32(0, 0x04034b50, true);   // local file header signature
+  lv.setUint16(4, 20, true);           // version needed to extract
+  lv.setUint16(6, 0x0800, true);       // flags: UTF-8 filename
+  lv.setUint16(8, 0, true);            // method: stored
+  lv.setUint16(10, dosTime, true);
+  lv.setUint16(12, dosDate, true);
+  lv.setUint32(14, crc, true);
+  lv.setUint32(18, bytes.length, true);  // compressed size
+  lv.setUint32(22, bytes.length, true);  // uncompressed size
+  lv.setUint16(26, nameBytes.length, true);
+  lv.setUint16(28, 0, true);           // extra field length
+  local.set(nameBytes, 30);
+  local.set(bytes, 30 + nameBytes.length);
+
+  const central = new Uint8Array(46 + nameBytes.length);
+  const cv = new DataView(central.buffer);
+  cv.setUint32(0, 0x02014b50, true);   // central directory signature
+  cv.setUint16(4, 20, true);           // version made by
+  cv.setUint16(6, 20, true);           // version needed
+  cv.setUint16(8, 0x0800, true);       // flags: UTF-8 filename
+  cv.setUint16(10, 0, true);           // method: stored
+  cv.setUint16(12, dosTime, true);
+  cv.setUint16(14, dosDate, true);
+  cv.setUint32(16, crc, true);
+  cv.setUint32(20, bytes.length, true);
+  cv.setUint32(24, bytes.length, true);
+  cv.setUint16(28, nameBytes.length, true);
+  cv.setUint32(42, 0, true);           // local header offset
+  central.set(nameBytes, 46);
+
+  const end = new Uint8Array(22);
+  const ev = new DataView(end.buffer);
+  ev.setUint32(0, 0x06054b50, true);   // EOCD signature
+  ev.setUint16(8, 1, true);            // entries on this disk
+  ev.setUint16(10, 1, true);           // entries total
+  ev.setUint32(12, central.length, true);
+  ev.setUint32(16, local.length, true);
+
+  const out = new Uint8Array(local.length + central.length + end.length);
+  out.set(local, 0);
+  out.set(central, local.length);
+  out.set(end, local.length + central.length);
+  return out;
+}
+
 // Attachment summary per archived message, computed inside the /sent query:
-// the count for the list line, and id<US>filename<US>size triples (US =
-// char(31), a separator that cannot appear in real filenames' pairing) for
-// the expanded view. GROUP_CONCAT needs the separator spelled out — with
-// the default it would join multiple attachments with commas and the
-// triples would fall apart.
+// the count for the list line, and id<US>filename<US>size<US>orig_filename
+// quadruples (US = char(31), a separator that cannot appear in real
+// filenames) for the expanded view. GROUP_CONCAT needs the separator
+// spelled out — with the default it would join multiple attachments with
+// commas and the groups would fall apart. orig_filename is set when the
+// file was wrapped in a zip (blocked type) and names the file inside.
+const US = String.fromCharCode(31);
 const ATTACHMENT_SUBSELECTS =
   "(SELECT COUNT(*) FROM attachments a WHERE a.email_id = emails.id) AS attachment_count, " +
-  "(SELECT COALESCE(GROUP_CONCAT(a.id || char(31) || a.filename || char(31) || a.size, char(31)), '') " +
+  "(SELECT COALESCE(GROUP_CONCAT(a.id || char(31) || a.filename || char(31) || a.size || " +
+  "char(31) || COALESCE(a.orig_filename, ''), char(31)), '') " +
   "FROM attachments a WHERE a.email_id = emails.id) AS attachment_files ";
 
 // PASSWORD login sessions: 30-day signed cookies.
@@ -135,8 +252,11 @@ async function sessionHmacHex(env, message) {
 }
 
 function hexToBytes(hex) {
+  // Two hex characters per byte — the signature is 64 chars for 32 bytes.
+  // (An earlier build slid a 16-char window and kept its last two chars,
+  // decoding every signature into garbage so no session ever verified.)
   const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 16).slice(-2), 16) || parseInt(hex.substr(i * 2, 2), 16);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
   return out;
 }
 
@@ -192,9 +312,12 @@ async function requirePage(request, env, url) {
 
 // The post-login destination must be a same-site path: it starts with "/",
 // is not protocol-relative ("//"), and carries no header-breaking chars.
+// Backslashes are refused too — browsers normalize "\" to "/" in URLs, so
+// "/\evil.com" would otherwise pass the "//" check and still redirect off
+// site.
 function safeNext(raw) {
   const s = String(raw || "");
-  if (!s.startsWith("/") || s.startsWith("//") || /[\r\n]/.test(s)) return "/";
+  if (!s.startsWith("/") || s.startsWith("//") || /[\r\n\\]/.test(s)) return "/";
   return s;
 }
 
@@ -263,7 +386,8 @@ async function ensureSchema(env) {
   ).run();
 
   // Attachments (0.12.0): the bytes of every attached file, linked to the
-  // emails row of the attempt that carried it.
+  // emails row of the attempt that carried it. orig_filename records the
+  // name a zip-wrapped file had before it was wrapped (null otherwise).
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS attachments (" +
       "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
@@ -271,12 +395,20 @@ async function ensureSchema(env) {
       "filename TEXT NOT NULL, " +
       "content_type TEXT, " +
       "size INTEGER NOT NULL, " +
-      "data BLOB NOT NULL" +
+      "data BLOB NOT NULL, " +
+      "orig_filename TEXT" +
       ")"
   ).run();
   await env.DB.prepare(
     "CREATE INDEX IF NOT EXISTS idx_attachments_email ON attachments (email_id)"
   ).run();
+  // Databases created before orig_filename existed learn it here; the
+  // "duplicate column" error is expected once the column exists.
+  try {
+    await env.DB.prepare("ALTER TABLE attachments ADD COLUMN orig_filename TEXT").run();
+  } catch (e) {
+    if (!String(e.message || e).includes("duplicate column")) throw e;
+  }
 
   schemaReady = true;
 }
@@ -1014,60 +1146,105 @@ async function handleSend(request, env) {
     ? fromName + " <" + fromLocal + "@" + fromDomain + ">"
     : fromLocal + "@" + fromDomain;
 
-  const payload = { from, to: recipients, subject };
-  if (text) payload.text = text;
-  if (html) payload.html = html;
-  if (replyTo) payload.reply_to = replyTo;
-  if (cc.length) payload.cc = cc;
-  if (bcc.length) payload.bcc = bcc;
-  if (files.length) {
-    payload.attachments = files.map(function (f) {
-      const a = { filename: f.name, content: bytesToBase64(f.bytes) };
-      if (f.type) a.content_type = f.type;
-      return a;
-    });
+  // Wrap attachment types mail providers refuse as raw files (the Resend
+  // blocklist above): each becomes "<original name>.zip" with the original
+  // file inside, byte for byte. Everything else rides as-is, so the
+  // substitution only ever touches files that would otherwise fail.
+  const wrapped = [];
+  for (const f of files) {
+    const orig = f.name;
+    if (isBlockedType(orig)) {
+      f.bytes = zipWrap(orig, f.bytes);
+      f.name = orig + ".zip";
+      f.type = "application/zip";
+      f.orig = orig;
+      wrapped.push(orig);
+    }
+  }
+
+  const buildPayload = function (fileList) {
+    const p = { from, to: recipients, subject };
+    if (text) p.text = text;
+    if (html) p.html = html;
+    if (replyTo) p.reply_to = replyTo;
+    if (cc.length) p.cc = cc;
+    if (bcc.length) p.bcc = bcc;
+    if (fileList.length) {
+      p.attachments = fileList.map(function (f) {
+        const a = { filename: f.name, content: bytesToBase64(f.bytes) };
+        if (f.type) a.content_type = f.type;
+        return a;
+      });
+    }
+    return p;
+  };
+
+  async function attemptSend(payload) {
+    let res;
+    try {
+      res = await fetch(RESEND_ENDPOINT, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + env.RESEND_KEY,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      return { ok: false, network: true, error: "Could not reach Resend: " + err.message };
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return { ok: true, id: (data && data.id) || null };
+    return {
+      ok: false,
+      error: (data && data.message) || "Resend returned HTTP " + res.status + ".",
+    };
   }
 
   await ensureSchema(env);
 
-  // What gets archived: the HTML part when present, otherwise the text.
-  const storedBody = html || text;
-  const contentType = html ? "html" : "text";
+  // One flow for every outcome: Resend is called — retrying once with the
+  // remaining files zipped when it refuses an attachment type — the
+  // attempt is archived, and the files that rode with it are stored next
+  // to it. Both archive writes are best-effort: a logging problem never
+  // breaks a delivered email; the response just carries a warning flag.
+  let result = await attemptSend(buildPayload(files));
 
-  // One flow for every outcome: Resend is called, the attempt is archived,
-  // and the files that rode with it are stored next to it. Both archive
-  // writes are best-effort — a logging problem never breaks a delivered
-  // email; the response just carries a warning flag.
-  let res = null;
+  // Resend refused an attachment type that was not on the known blocklist:
+  // zip every remaining raw file the same way (the original bytes survive
+  // inside each archive) and try exactly once more before giving up.
+  if (
+    !result.ok && !result.network &&
+    /attachment|file type|not allowed|blocked/i.test(result.error || "") &&
+    files.some(function (f) { return !f.orig; })
+  ) {
+    for (const f of files) {
+      if (f.orig) continue;
+      const orig = f.name;
+      f.bytes = zipWrap(orig, f.bytes);
+      f.name = orig + ".zip";
+      f.type = "application/zip";
+      f.orig = orig;
+      wrapped.push(orig);
+    }
+    result = await attemptSend(buildPayload(files));
+  }
+
   let resendId = null;
   let status = "sent";
   let errMsg = null;
   let httpStatus = 200;
-  try {
-    res = await fetch(RESEND_ENDPOINT, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer " + env.RESEND_KEY,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
+  if (result.ok) {
+    resendId = result.id;
+  } else {
     status = "failed";
-    errMsg = "Could not reach Resend: " + err.message;
+    errMsg = result.error;
     httpStatus = 502;
   }
 
-  if (res) {
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      resendId = (data && data.id) || null;
-    } else {
-      status = "failed";
-      errMsg = (data && data.message) || "Resend returned HTTP " + res.status + ".";
-      httpStatus = 502;
-    }
-  }
+  // What gets archived: the HTML part when present, otherwise the text.
+  const storedBody = html || text;
+  const contentType = html ? "html" : "text";
 
   const rowId = await logEmail(env, resendId, from, recipients, cc, bcc, replyTo,
     subject, storedBody, contentType, status, errMsg);
@@ -1075,6 +1252,7 @@ async function handleSend(request, env) {
 
   const out = { success: status === "sent", id: resendId, saved: rowId !== null };
   if (files.length) out.attachments_saved = attachmentsSaved;
+  if (wrapped.length) out.attachments_wrapped = wrapped;
   if (errMsg) out.error = errMsg;
   return json(out, httpStatus);
 }
@@ -1087,8 +1265,8 @@ async function storeAttachments(env, rowId, files) {
   try {
     const statements = files.map(function (f) {
       return env.DB.prepare(
-        "INSERT INTO attachments (email_id, filename, content_type, size, data) VALUES (?, ?, ?, ?, ?)"
-      ).bind(rowId, f.name, f.type || null, f.bytes.byteLength, f.bytes);
+        "INSERT INTO attachments (email_id, filename, content_type, size, data, orig_filename) VALUES (?, ?, ?, ?, ?, ?)"
+      ).bind(rowId, f.name, f.type || null, f.bytes.byteLength, f.bytes, f.orig || null);
     });
     for (let i = 0; i < statements.length; i += 50) {
       await env.DB.batch(statements.slice(i, i + 50));
@@ -1932,6 +2110,9 @@ const ICON_LOGOUT =
 
 // Restores the saved theme before first paint, and flips it on any click of
 // #theme-toggle (the shell and the login page both carry that button).
+// The same script also powers the login page's small conveniences — the
+// show/hide password toggle and a one-shot submit guard — wired to their
+// element ids, so pages without them are untouched.
 const THEME_SCRIPT = `<script>
 (function () {
   try {
@@ -1954,6 +2135,31 @@ const THEME_SCRIPT = `<script>
       el = el.parentNode;
     }
   });
+  // Login page only: reveal/hide the password field...
+  var pwToggle = document.getElementById("pw-toggle");
+  if (pwToggle) {
+    pwToggle.addEventListener("click", function () {
+      var input = document.getElementById("password");
+      if (!input) return;
+      var show = input.type === "password";
+      input.type = show ? "text" : "password";
+      pwToggle.textContent = show ? "Hide" : "Show";
+      pwToggle.setAttribute("aria-pressed", show ? "true" : "false");
+      input.focus();
+    });
+    // ...and make double-submit impossible: the button locks the moment
+    // the form is sent the first time.
+    var form = document.getElementById("login-form");
+    if (form) {
+      form.addEventListener("submit", function () {
+        var b = form.querySelector('button[type="submit"]');
+        if (b) {
+          b.disabled = true;
+          b.textContent = "Signing in\\u2026";
+        }
+      });
+    }
+  }
 })();
 </script>`;
 
@@ -2303,8 +2509,9 @@ function renderShell(o) {
 }
 
 // The login page stands apart from the shell (no navigation until you are
-// in), but shares its CSS and the theme toggle. Plain HTML form POST — the
-// page itself needs no script.
+// in), but shares its CSS and the theme toggle. Plain HTML form POST; the
+// shared script adds only the show/hide password toggle and the one-shot
+// submit guard (both degrade gracefully without JavaScript).
 function renderLoginPage(next, error) {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -2315,14 +2522,33 @@ function renderLoginPage(next, error) {
 <style>
  ${SHARED_CSS}
   .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
-  .login-card { width: 100%; max-width: 340px; }
+  .login-card { width: 100%; max-width: 360px; padding: 28px; }
   .login-brand { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
   .login-card .sub { color: var(--muted); font-size: 14px; margin: 6px 0 4px; }
-  .login-card .warn { margin: 0 0 8px; }
+  .login-card .warn { margin: 12px 0 0; }
+  .login-card form { margin-top: 4px; }
   .login-card .btn { margin-top: 18px; }
   .login-hint { margin: 14px 0 0; text-align: center; }
   .login-theme { position: fixed; top: 14px; right: 14px; }
   .login-theme .theme-toggle { width: auto; padding: 8px 12px; }
+  .pw-row { position: relative; }
+  .pw-row input { padding-right: 64px; }
+  #pw-toggle {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    border: none;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 6px 8px;
+    border-radius: 6px;
+  }
+  #pw-toggle:hover { color: var(--fg); }
 </style>
  ${THEME_SCRIPT}
 </head>
@@ -2337,10 +2563,13 @@ function renderLoginPage(next, error) {
   <div class="card login-card">
     <div class="login-brand"><span class="brand-icon">${ICON_BRAND}</span><span>Outbox</span></div>
     <p class="sub">Enter the password to continue.</p>
-    ${error ? '<div class="warn">' + escapeHtml(error) + "</div>" : ""}
-    <form method="post" action="/login">
+    ${error ? '<div class="warn" role="alert">' + escapeHtml(error) + "</div>" : ""}
+    <form method="post" action="/login" id="login-form">
       <label for="password">Password</label>
-      <input id="password" type="password" name="password" required autofocus autocomplete="current-password">
+      <div class="pw-row">
+        <input id="password" type="password" name="password" required autofocus autocomplete="current-password" spellcheck="false">
+        <button type="button" id="pw-toggle" aria-pressed="false" aria-label="Show or hide the password">Show</button>
+      </div>
       <input type="hidden" name="next" value="${escapeHtml(next)}">
       <button type="submit" class="btn block">Log in</button>
     </form>
@@ -2354,6 +2583,7 @@ function renderLoginPage(next, error) {
 function renderPage(domains, token, showLogout) {
   const domainsJson = JSON.stringify(domains).replace(/</g, "\\u003c");
   const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
+  const blockedJson = JSON.stringify(Array.from(BLOCKED_EXTS)).replace(/</g, "\\u003c");
 
   // The picker appears with two or more domains; the first is the default.
   const domainOptions = domains
@@ -2406,7 +2636,7 @@ function renderPage(domains, token, showLogout) {
       <label for="attachments" class="btn ghost small">Add files</label>
     </div>
     <ul id="attachment-list" class="attach-list" hidden></ul>
-    <div class="hint" id="attachment-hint">Optional — up to 10 files, 1.5 MB each, 25 MB total. Archived with the message in D1 and sent via Resend.</div>
+    <div class="hint" id="attachment-hint">Optional — any file type accepted. Up to 10 files, 1.5 MB each, 25 MB total. Types email providers refuse (like .js or .exe) travel as a .zip with the original file inside. Archived with the message in D1 and sent via Resend.</div>
     <button id="submit-btn" type="submit" class="btn block">Send email</button>
   </form>
   <div class="status" id="status"></div>
@@ -2466,6 +2696,7 @@ function renderPage(domains, token, showLogout) {
   }
   .attach-list li:last-child { border-bottom: none; }
   .attach-list .att-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .attach-list .att-note { flex: none; color: var(--muted); font-size: 12px; }
   .attach-list .att-size { flex: none; color: var(--muted); }
   .attach-list button {
     flex: none;
@@ -2486,6 +2717,18 @@ function renderPage(domains, token, showLogout) {
 (function () {
   var DOMAINS = ${domainsJson};
   var TOKEN = ${tokenJson};
+  var BLOCKED = ${blockedJson};
+  // Mirrors the server's list of extensions mail providers refuse as raw
+  // files — those are sent wrapped in a zip with the original inside, so
+  // the list row says so up front.
+  function extBlocked(name) {
+    var m = /\\.([A-Za-z0-9]{1,16})$/.exec(String(name || ""));
+    var ext = m ? m[1].toLowerCase() : "";
+    for (var i = 0; i < BLOCKED.length; i++) {
+      if (BLOCKED[i] === ext) return true;
+    }
+    return false;
+  }
   var form = document.getElementById("send-form");
   var statusBox = document.getElementById("status");
   var localInput = document.getElementById("from_local");
@@ -2541,6 +2784,15 @@ function renderPage(domains, token, showLogout) {
         var name = document.createElement("span");
         name.className = "att-name";
         name.textContent = picked[idx].name;
+        if (extBlocked(picked[idx].name)) {
+          var note = document.createElement("span");
+          note.className = "att-note";
+          note.textContent = "will be sent as .zip";
+          li.appendChild(name);
+          li.appendChild(note);
+        } else {
+          li.appendChild(name);
+        }
         var size = document.createElement("span");
         size.className = "att-size";
         size.textContent = fmtSize(picked[idx].size);
@@ -2551,7 +2803,6 @@ function renderPage(domains, token, showLogout) {
           picked.splice(idx, 1);
           showPicked("");
         });
-        li.appendChild(name);
         li.appendChild(size);
         li.appendChild(rm);
         attList.appendChild(li);
@@ -2680,6 +2931,10 @@ function renderPage(domains, token, showLogout) {
           var msg = "Email sent!" + (data.id ? " (Resend ID: " + data.id + ")" : "");
           if (data.saved === false) msg += " — warning: could not save to history.";
           if (data.attachments_saved === false) msg += " — warning: attachments could not be saved to history.";
+          if (data.attachments_wrapped && data.attachments_wrapped.length) {
+            msg += " — sent as .zip: " + data.attachments_wrapped.join(", ") +
+              " (email providers refuse this file type; the original file is inside each zip).";
+          }
           statusBox.textContent = msg;
           statusBox.className = "status success";
           form.reset();
@@ -2877,9 +3132,17 @@ function renderSentPage(rows, token, domains, showLogout, view) {
           const attCount = Number(r.attachment_count || 0);
           const attPairs = [];
           if (r.attachment_files) {
-            const parts = String(r.attachment_files).split("");
-            for (let i = 0; i + 2 < parts.length; i += 3) {
-              attPairs.push({ id: parts[i], name: parts[i + 1], size: Number(parts[i + 2]) });
+            // Quadruples of id<US>filename<US>size<US>orig_filename, joined
+            // by the same separator — the SQL builds them with char(31),
+            // so the split must use the very same byte (0x1F).
+            const parts = String(r.attachment_files).split(US);
+            for (let i = 0; i + 3 < parts.length; i += 4) {
+              attPairs.push({
+                id: parts[i],
+                name: parts[i + 1],
+                size: Number(parts[i + 2]),
+                orig: parts[i + 3],
+              });
             }
           }
           const attLine = attPairs.length
@@ -2887,7 +3150,8 @@ function renderSentPage(rows, token, domains, showLogout, view) {
               attPairs
                 .map(function (a) {
                   return '<a href="/attachments/' + encodeURIComponent(a.id) + tokenParam + '">' +
-                    escapeHtml(a.name) + "</a> <span class=\"muted\">(" + humanBytes(a.size) + ")</span>";
+                    escapeHtml(a.name) + "</a> <span class=\"muted\">(" + humanBytes(a.size) + ")" +
+                    (a.orig ? " — contains " + escapeHtml(a.orig) : "") + "</span>";
                 })
                 .join(", ") +
               "</p>"
@@ -3326,3 +3590,4 @@ function renderUsagePage(stats, token, domains, showLogout, storage) {
     script: script,
   });
 }
+// 注：部分内容可能由AI生成
