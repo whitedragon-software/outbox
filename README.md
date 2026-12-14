@@ -85,9 +85,17 @@ app is open.
 **Password (`PASSWORD` secret).** Every page redirects to a login screen.
 A correct password sets a signed session cookie — HttpOnly, Secure,
 SameSite=Lax, valid 30 days — and returns you to the page you originally
-asked for. The cookie's signing key is derived from the password, so
-changing `PASSWORD` immediately logs out every browser everywhere. A
-"Log out" link appears in the sidebar.
+asked for, where the cookie now keeps you signed in as promised (an
+earlier build decoded the cookie's signature incorrectly, so no session
+ever validated and the login screen looped forever — fixed in this
+release). The post-login destination is checked to be a same-site path
+(including the backslash trick browsers normalize into `//`, so it can
+never redirect off site). The login screen itself gained a show/hide
+password toggle and a one-shot submit guard — the button locks the moment
+the form is first sent, so a double click cannot post twice — and both
+degrade gracefully without JavaScript. The cookie's signing key is
+derived from the password, so changing `PASSWORD` immediately logs out
+every browser everywhere. A "Log out" link appears in the sidebar.
 
 **Token (`AUTH_TOKEN` secret).** Pages require `?token=…`; API calls
 require the `X-Auth-Token` header. Handy for curl and scripts, and for
@@ -150,6 +158,23 @@ MB after base64 encoding, and base64 inflates by a third, so 25 MB raw
 stays under it). Sent files are stored with the message in D1 and appear
 on `/sent` with a download link each.
 
+**Every file extension is accepted.** Outbox keeps no allowlist or
+denylist of its own — the picker and the API take anything. What it does
+handle is the blocklist Resend enforces on *sending* (published in their
+knowledge base; 89 extensions including `.js`, `.exe`, `.bat`, `.msi`):
+mail providers refuse those files as raw attachments, and Gmail or
+Outlook block most of them at delivery too. A file with one of those
+extensions therefore travels as a zip instead: `script.js` is sent and
+archived as `script.js.zip`, with the original `script.js` inside, byte
+for byte — the recipient extracts the exact file that was attached. The
+compose list marks such files "will be sent as .zip" at pick time, the
+confirmation says which files were wrapped, and `/sent` shows the zip's
+download link with the original name beside it. If Resend ever refuses a
+type that is not on the known list, every remaining raw file is zipped
+the same way and the send is retried once before giving up. Zips only
+appear for types that would otherwise fail — a `.png` or `.pdf` rides
+as-is.
+
 Programmatic use — `text`, `html`, or both (both = HTML with a plain-text
 fallback part, which is friendliest to spam filters):
 
@@ -182,7 +207,11 @@ curl -X POST https://outbox.<username>.workers.dev/send \
 
 The same three caps apply — 10 files, 1.5 MB per file, 25 MB decoded in
 total — and a send that breaks one is refused before anything is stored.
-The response's `attachments_saved` field counts what was stored.
+Any file extension is accepted; extensions on Resend's sending blocklist
+(`.js` and the rest) are wrapped in a zip automatically, exactly as the
+form does, and the response's `attachments_wrapped` array names the
+original files that were substituted. The response's `attachments_saved`
+field counts what was stored.
 
 The `/usage` dashboard pulls the most recent sends straight from Resend's
 own records, so its counts agree with Resend's dashboard even for emails
@@ -244,15 +273,22 @@ isn't verified in Resend yet.
 **Attachments.** Files are capped and validated before anything is
 written — 10 per message, 1.5 MB per file, 25 MB decoded in total — then
 stored in the `attachments` table beside the message row (filename,
-content type, size, the bytes as a BLOB, indexed by email) in batches of
-50 through `DB.batch`, and passed to Resend as base64. The table is
-created by the same first-use bootstrap as the rest of the schema, so
-existing databases pick it up without a manual migration. Downloads go
-through `GET /attachments/:id`, authed like the pages, served with a
-UTF-8-safe `Content-Disposition` and no caching. Attachment bytes count
-toward the storage figure on `/usage`; the CSV export and import carry no
-attachment contents — the export keeps its 14 columns, so an
-export/import round-trip restores the history but not the files.
+content type, size, the bytes as a BLOB, the pre-zip name when one was
+wrapped, indexed by email) in batches of 50 through `DB.batch`, and
+passed to Resend as base64. Every extension is accepted; files whose
+extension is on Resend's sending blocklist are wrapped in a stored
+(uncompressed) zip first — built by a small dependency-free ZIP writer
+inside the Worker, the original file inside byte for byte — and if
+Resend still refuses an attachment type, the remaining raw files are
+zipped the same way and the send retried once. The table is created by
+the same first-use bootstrap as the rest of the schema, so existing
+databases pick it up (and the `orig_filename` column) without a manual
+migration. Downloads go through `GET /attachments/:id`, authed like the
+pages, served with a UTF-8-safe `Content-Disposition` and no caching.
+Attachment bytes count toward the storage figure on `/usage`; the CSV
+export and import carry no attachment contents — the export keeps its 14
+columns, so an export/import round-trip restores the history but not the
+files.
 
 **Domains.** The sending-domain list is a D1 table, edited only at
 `/domains` — environment variables are never consulted. Add and remove as
@@ -270,7 +306,10 @@ password — rotating it revokes every session at once), and `AUTH_TOKEN`
 covers programmatic access (`?token=` on pages, `X-Auth-Token` on POSTs).
 Either credential is enough; with neither set, Outbox is open. All secret
 comparisons — header token, query token, password, cookie signature — are
-constant-time, and a failed login pauses half a second.
+constant-time, and a failed login pauses half a second. The post-login
+redirect is confined to same-site paths: protocol-relative starts and
+backslashes (which browsers read as `/`) are refused, so the `next`
+parameter can never be turned into an open redirect.
 
 **History.** Every send attempt — success *and* failure — is written to D1
 in the same request. The `emails` table is created automatically on first
@@ -431,6 +470,18 @@ block: its auto-submit is one inline `onchange` attribute.
     percentage jumps and the free space shrinks; a bare number counts as
     MB; clearing the field restores the 10 GB default. Try adding a file
     over 1.5 MB: refused at pick time with the reason.
+18. Attach a `.js` file: the list marks it "will be sent as .zip"; send —
+    the confirmation names it as zipped, the email carries `name.js.zip`,
+    and `/sent` shows the download link with "contains name.js" beside it.
+    Download it and extract: the original file comes out byte for byte.
+    A `.png` attachment, by contrast, rides as-is with no zip note.
+19. With `PASSWORD` set, open `/login`: press **Show** and the password
+    becomes readable, press **Hide** to mask it again; submit and the
+    button locks as "Signing in…" so a double click cannot post twice; a
+    wrong password shows the red error above the field; the right one
+    lands you on the page you asked for — and reloading it, or visiting
+    any other tab, keeps you signed in instead of bouncing back to the
+    login screen.
 
 ---
 
@@ -466,6 +517,9 @@ block: its auto-submit is one inline `onchange` attribute.
   Resend's 40 MB payload after base64. Files live in the database only:
   the CSV export keeps its 14 columns and carries no attachment contents,
   so an export/import round-trip restores the history but not the files.
+  Every extension is accepted, but types on Resend's sending blocklist
+  (`.js` among them) travel as a zip with the original inside — the
+  substitution is reported in the response and on `/sent`, not optional.
 - Import accepts only Outbox's own export format — the same 14 column
   names, header row required. Migrations from other tools mean reworking
   the file into that shape first.
