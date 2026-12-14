@@ -19,6 +19,26 @@
   `content`, under the same three caps. A send that breaks a cap is
   refused before anything is written, and the response reports
   `attachments_saved`.
+- Every file extension is accepted — no allowlist or denylist anywhere in
+  Outbox, in the picker or the API. What the build handles instead is the
+  blocklist Resend enforces on *sending* (their published list of 89
+  extensions — `.js`, `.exe`, `.bat`, `.msi` and the rest): a raw file
+  with one of those extensions is refused by Resend before it ever
+  reaches a mailbox, and Gmail and Outlook block most of them at delivery
+  too. A file with a blocked extension therefore travels as a zip:
+  `script.js` is sent and archived as `script.js.zip` with the original
+  `script.js` inside, byte for byte — the recipient extracts exactly what
+  was attached. The wrapping uses a small dependency-free ZIP writer in
+  the Worker (stored entries, CRC-32, UTF-8 filenames), the compose list
+  marks such files "will be sent as .zip" at pick time, the response
+  reports them in `attachments_wrapped`, and `/sent` shows the zip's
+  download link with the original name beside it. If Resend refuses an
+  attachment type that is not on the known list, the remaining raw files
+  are zipped the same way and the send is retried once before giving up.
+  Files without a blocked extension are untouched.
+- The attachments table gained `orig_filename` (added by the same
+  idempotent bootstrap/migration pattern as the other columns) so a
+  zip-wrapped file can remember the name it came in with.
 - Attachments are stored in the database and sent: validated files go to
   a new `attachments` table (id, email_id, filename, content type, size,
   the bytes as a BLOB, indexed by email_id) created by the same
@@ -50,12 +70,41 @@
   programmatically.
 
 ### Fixed
+- **Logging in never actually kept you logged in.** The session cookie's
+  hex signature was decoded with a sliding 16-character window instead of
+  two characters per byte, so the decoded signature was garbage and the
+  HMAC check failed on every request. The effect: you entered the correct
+  password, were redirected with a fresh cookie — and the very next page
+  load treated you as logged out and bounced you back to the login
+  screen, forever. The decoder now reads two hex characters per byte, and
+  a session survives exactly as the 30-day cookie promises.
+- The attachment line on `/sent` never rendered: the SQL builds the
+  per-message attachment summary with `char(31)` separators, but the
+  renderer split it on `char(1)` — a stray control character that never
+  matched, so every message showed zero attachments and no download
+  links, even ones carrying files. The split now uses the very same
+  byte the SQL joins with, and the line renders as intended (now with
+  the pre-zip original name beside wrapped files).
 - Adding a second attachment replaced the first: a file input replaces
   its whole selection on every pick, so each new `change` event threw
   away the files already listed. The compose script now keeps one
   persistent list that every pick adds to, skips files already on it,
   and clears the input's value after absorbing a pick — so picking the
   same file twice in a row still fires the next `change`.
+- The login `next` parameter could be turned into an open redirect:
+  `safeNext` rejected protocol-relative `//` starts, but browsers
+  normalize backslashes to slashes in URLs, so a crafted
+  `?next=/\evil.com` passed the check and hopped off site. Backslashes
+  are now refused outright.
+
+### Changed
+- The login screen got easier to use: a Show/Hide toggle for the
+  password field, a one-shot submit guard that locks the button as
+  "Signing in…" the moment the form is first sent (double clicks can no
+  longer post twice), the error box marked `role="alert"` for screen
+  readers, and a slightly roomier card. Both conveniences run through
+  the shared script and degrade gracefully without JavaScript — the
+  form itself is still a plain HTML POST.
 
 ## 0.11.0
 
@@ -333,4 +382,3 @@
   usually means the domain isn't verified in Resend yet.
 - Optional `AUTH_TOKEN` protection: pages require `?token=…`, API calls
   the `X-Auth-Token` header. **Unset, everything behaves as before.**
-- Configuration: `RESEND_KEY` (secret), `DOMAIN1` (var).
