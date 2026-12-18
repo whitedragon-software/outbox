@@ -485,6 +485,8 @@ async function ensureSchema(env) {
       "time TEXT NOT NULL DEFAULT '09:00', " +
       "tz TEXT NOT NULL DEFAULT 'UTC', " +
       "active INTEGER NOT NULL DEFAULT 1, " +
+      "interval_minutes INTEGER, " +
+      "interval_anchor INTEGER, " +
       "last_run_key TEXT, " +
       "last_run_at TEXT, " +
       "last_status TEXT, " +
@@ -495,6 +497,18 @@ async function ensureSchema(env) {
       "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
       ")"
   ).run();
+  // Custom-interval columns for databases created before 0.12.1; the
+  // "duplicate column" errors are expected once they exist.
+  try {
+    await env.DB.prepare("ALTER TABLE automations ADD COLUMN interval_minutes INTEGER").run();
+  } catch (e) {
+    if (!String(e.message || e).includes("duplicate column")) throw e;
+  }
+  try {
+    await env.DB.prepare("ALTER TABLE automations ADD COLUMN interval_anchor INTEGER").run();
+  } catch (e) {
+    if (!String(e.message || e).includes("duplicate column")) throw e;
+  }
 
   schemaReady = true;
 }
@@ -527,9 +541,15 @@ export default {
     await runDueAutomations(env);
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const showLogout = !!env.PASSWORD;
+    // Secure only over https: browsers refuse to STORE a Secure cookie on
+    // a plain-HTTP origin (wrangler dev, http previews), so a correct
+    // password used to log you in and bounce you straight back out. On
+    // https origins — every real deployment — the attribute is kept.
+    const isHttps = url.protocol === "https:" ||
+      /(^|,\s*)https/i.test(request.headers.get("x-forwarded-proto") || "");
 
     // Login (only active when PASSWORD is set)
     if (url.pathname === "/login") {
@@ -562,7 +582,8 @@ export default {
               "Cache-Control": "no-store",
               "Set-Cookie":
                 "outbox_session=" + exp + "." + sig +
-                "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=" + SESSION_MAX_AGE_S,
+                "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + SESSION_MAX_AGE_S +
+                (isHttps ? "; Secure" : ""),
             },
           });
         }
@@ -583,7 +604,7 @@ export default {
         headers: {
           Location: env.PASSWORD ? "/login" : "/",
           "Cache-Control": "no-store",
-          "Set-Cookie": "outbox_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          "Set-Cookie": "outbox_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" + (isHttps ? "; Secure" : ""),
         },
       });
     }
@@ -842,16 +863,19 @@ export default {
       let domains;
 
       if (resend.ok) {
-        // Reconciliation, the rejected count and the domain list are
-        // independent — run them concurrently, not one after another.
-        const settled = await Promise.all([
-          env.DB ? reconcileFromResend(env, resend.list) : Promise.resolve(),
-          getDomains(env),
-          countRejected(env),
-        ]);
-        domains = settled[1];
+        // Reconciliation back-fills D1 in the background so the page
+        // renders as soon as Resend answers, instead of waiting on a
+        // chain of database writes. Without a waitUntil-capable context
+        // (tests, exotic runtimes) it runs inline as before.
+        if (env.DB) {
+          const reconcile = reconcileFromResend(env, resend.list);
+          if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(reconcile);
+          else await reconcile;
+        }
+        const settled = await Promise.all([getDomains(env), countRejected(env)]);
+        domains = settled[0];
         stats = resend.stats;
-        stats.cards.push({ num: settled[2], lbl: "Rejected (worker log)", bad: true });
+        stats.cards.push({ num: settled[1], lbl: "Rejected (worker log)", bad: true });
       } else {
         stats = env.DB ? await getD1Stats(env) : emptyStats();
         stats.warning =
@@ -1175,12 +1199,13 @@ export default {
       const f = parsed.fields;
       try {
         await env.DB.prepare(
-          "INSERT INTO automations (name, subject, body, content_type, from_name, from_local, from_domain, reply_to, list_id, to_addresses, freq, weekday, monthday, time, tz, active) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          "INSERT INTO automations (name, subject, body, content_type, from_name, from_local, from_domain, reply_to, list_id, to_addresses, freq, weekday, monthday, time, tz, active, interval_minutes, interval_anchor, last_run_key) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ).bind(
           f.name, f.subject, f.body, f.content_type, f.from_name || null, f.from_local,
           f.from_domain, f.reply_to || null, f.list_id, f.to_addresses,
-          f.freq, f.weekday, f.monthday, f.time, f.tz, f.active
+          f.freq, f.weekday, f.monthday, f.time, f.tz, f.active,
+          f.interval_minutes, f.interval_anchor, f.last_run_key
         ).run();
       } catch (err) {
         return json({ success: false, error: "Could not save the schedule: " + err.message }, 500);
@@ -1214,11 +1239,13 @@ export default {
         await env.DB.prepare(
           "UPDATE automations SET name = ?, subject = ?, body = ?, content_type = ?, from_name = ?, " +
           "from_local = ?, from_domain = ?, reply_to = ?, list_id = ?, to_addresses = ?, freq = ?, " +
-          "weekday = ?, monthday = ?, time = ?, tz = ?, active = ? WHERE id = ?"
+          "weekday = ?, monthday = ?, time = ?, tz = ?, active = ?, " +
+          "interval_minutes = ?, interval_anchor = ?, last_run_key = ? WHERE id = ?"
         ).bind(
           f.name, f.subject, f.body, f.content_type, f.from_name || null, f.from_local,
           f.from_domain, f.reply_to || null, f.list_id, f.to_addresses,
-          f.freq, f.weekday, f.monthday, f.time, f.tz, f.active, id
+          f.freq, f.weekday, f.monthday, f.time, f.tz, f.active,
+          f.interval_minutes, f.interval_anchor, f.last_run_key, id
         ).run();
       } catch (err) {
         return json({ success: false, error: "Could not save the schedule: " + err.message }, 500);
@@ -1851,34 +1878,73 @@ async function automationFromBody(env, body, existing) {
     fields.to_addresses = custom.join(", ");
   }
 
-  fields.freq = merged.freq === "daily" || merged.freq === "monthly" ? merged.freq : "weekly";
-  if (fields.freq === "weekly") {
-    const wd = parseInt(merged.weekday, 10);
-    if (isNaN(wd) || wd < 0 || wd > 6) {
-      return { error: "Weekday must be 0 (Sunday) through 6 (Saturday)." };
+  fields.freq = merged.freq === "daily" || merged.freq === "weekly" ||
+    merged.freq === "monthly" || merged.freq === "interval"
+    ? merged.freq
+    : "weekly";
+
+  if (fields.freq === "interval") {
+    // Custom interval: every N minutes — the form sends the length in
+    // minutes (1 minute to 30 days). Timezone-agnostic by design: the
+    // cadence is anchored to the minute the schedule was saved, the
+    // first send goes out one full interval later, and each send after
+    // that one interval apart. Editing the interval (or switching into
+    // interval mode) re-anchors the clock and pre-claims slot zero, so
+    // saving never fires an immediate send.
+    const iv = parseInt(merged.interval_minutes, 10);
+    if (isNaN(iv) || iv < 1 || iv > 43200) {
+      return { error: "Interval must be between 1 minute and 30 days (43200 minutes)." };
     }
-    fields.weekday = wd;
-    fields.monthday = null;
-  } else if (fields.freq === "monthly") {
-    const md = parseInt(merged.monthday, 10);
-    if (isNaN(md) || md < 1 || md > 28) {
-      return { error: "Day of month must be 1 through 28 (safe in every month)." };
-    }
-    fields.monthday = md;
     fields.weekday = null;
+    fields.monthday = null;
+    fields.time = "00:00";
+    fields.tz = "UTC";
+    fields.interval_minutes = iv;
+    const changed = !existing || existing.freq !== "interval" ||
+      Number(existing.interval_minutes) !== iv || !existing.interval_anchor;
+    const nowMin = Math.floor(Date.now() / 60000);
+    if (changed) {
+      fields.interval_anchor = nowMin;
+      fields.last_run_key = "i0@" + nowMin;
+    } else {
+      fields.interval_anchor = Number(existing.interval_anchor);
+      fields.last_run_key = existing.last_run_key || null;
+    }
   } else {
-    fields.weekday = null;
-    fields.monthday = null;
-  }
+    fields.interval_minutes = null;
+    fields.interval_anchor = null;
+    // Keep whatever occurrence key a calendar schedule already claimed —
+    // editing today's already-sent 09:00 to 10:00 naturally fires again
+    // at 10:00, while a body-only edit never re-sends today.
+    fields.last_run_key = existing ? (existing.last_run_key || null) : null;
+    if (fields.freq === "weekly") {
+      const wd = parseInt(merged.weekday, 10);
+      if (isNaN(wd) || wd < 0 || wd > 6) {
+        return { error: "Weekday must be 0 (Sunday) through 6 (Saturday)." };
+      }
+      fields.weekday = wd;
+      fields.monthday = null;
+    } else if (fields.freq === "monthly") {
+      const md = parseInt(merged.monthday, 10);
+      if (isNaN(md) || md < 1 || md > 28) {
+        return { error: "Day of month must be 1 through 28 (safe in every month)." };
+      }
+      fields.monthday = md;
+      fields.weekday = null;
+    } else {
+      fields.weekday = null;
+      fields.monthday = null;
+    }
 
-  fields.time = String(merged.time || "").trim();
-  if (!TIME_RE.test(fields.time)) {
-    return { error: 'Time must look like "09:00" (24-hour).' };
-  }
+    fields.time = String(merged.time || "").trim();
+    if (!TIME_RE.test(fields.time)) {
+      return { error: 'Time must look like "09:00" (24-hour).' };
+    }
 
-  fields.tz = String(merged.tz || "UTC").trim() || "UTC";
-  if (!validTz(fields.tz)) {
-    return { error: "That timezone is not a valid IANA zone (e.g. Asia/Shanghai)." };
+    fields.tz = String(merged.tz || "UTC").trim() || "UTC";
+    if (!validTz(fields.tz)) {
+      return { error: "That timezone is not a valid IANA zone (e.g. Asia/Shanghai)." };
+    }
   }
 
   if (merged.active === undefined || merged.active === null) {
@@ -2453,17 +2519,32 @@ async function getD1Stats(env) {
   const last7d = counts[4];
   const last30d = counts[5];
 
-  const perDayMap = {};
-  try {
-    const r = await env.DB.prepare(
+  // The three heavier reads run concurrently with each other (each is
+  // individually best-effort, matching the previous per-read try/catch).
+  const safeAll = async (sql) => {
+    try {
+      return await env.DB.prepare(sql).all();
+    } catch {
+      return { results: [] };
+    }
+  };
+  const [perDayRes, recipRes, deliveryRes] = await Promise.all([
+    safeAll(
       "SELECT date(created_at) AS day, COUNT(*) AS c, " +
       "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS f " +
       "FROM emails WHERE created_at >= datetime('now', '-13 days') GROUP BY day"
-    ).all();
-    for (const row of r.results || []) {
-      perDayMap[row.day] = { c: row.c || 0, f: row.f || 0 };
-    }
-  } catch {}
+    ),
+    safeAll("SELECT to_addresses FROM emails ORDER BY id DESC LIMIT 500"),
+    safeAll(
+      "SELECT delivery_status AS s, COUNT(*) AS c " +
+      "FROM emails WHERE delivery_status IS NOT NULL GROUP BY delivery_status ORDER BY c DESC"
+    ),
+  ]);
+
+  const perDayMap = {};
+  for (const row of perDayRes.results || []) {
+    perDayMap[row.day] = { c: row.c || 0, f: row.f || 0 };
+  }
 
   const perDay = [];
   const now = new Date();
@@ -2475,30 +2556,18 @@ async function getD1Stats(env) {
   }
 
   const recipCounts = {};
-  try {
-    const r = await env.DB.prepare(
-      "SELECT to_addresses FROM emails ORDER BY id DESC LIMIT 500"
-    ).all();
-    for (const row of r.results || []) {
-      for (const addr of String(row.to_addresses || "").split(",")) {
-        const a = addr.trim();
-        if (a) recipCounts[a] = (recipCounts[a] || 0) + 1;
-      }
+  for (const row of recipRes.results || []) {
+    for (const addr of String(row.to_addresses || "").split(",")) {
+      const a = addr.trim();
+      if (a) recipCounts[a] = (recipCounts[a] || 0) + 1;
     }
-  } catch {}
+  }
   const topRecipients = Object.keys(recipCounts)
     .map(function (k) { return [k, recipCounts[k]]; })
     .sort(function (a, b) { return b[1] - a[1]; })
     .slice(0, 5);
 
-  let delivery = [];
-  try {
-    const r = await env.DB.prepare(
-      "SELECT delivery_status AS s, COUNT(*) AS c " +
-      "FROM emails WHERE delivery_status IS NOT NULL GROUP BY delivery_status ORDER BY c DESC"
-    ).all();
-    delivery = r.results || [];
-  } catch {}
+  const delivery = deliveryRes.results || [];
 
   return {
     source: "d1",
@@ -2611,40 +2680,45 @@ async function getStorageInfo(env) {
     capBytes: DEFAULT_DB_CAP_BYTES,
     capIsDefault: true,
   };
+  // One batched round trip for the three data reads (D1 runs the whole
+  // batch as one call); the PRAGMAs stay outside it — a failing PRAGMA
+  // would sink the batch — and run concurrently with each other.
   try {
-    const a = await env.DB.prepare(
-      "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM attachments"
-    ).first();
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM attachments"
+      ),
+      env.DB.prepare("SELECT value FROM settings WHERE key = 'db_cap_mb'"),
+      env.DB.prepare(
+        "SELECT COALESCE(SUM(" +
+        "LENGTH(COALESCE(body, '')) + LENGTH(COALESCE(subject, '')) + " +
+        "LENGTH(COALESCE(to_addresses, '')) + LENGTH(COALESCE(cc_addresses, '')) + " +
+        "LENGTH(COALESCE(bcc_addresses, '')) + LENGTH(COALESCE(from_address, '')) + " +
+        "LENGTH(COALESCE(reply_to, '')) + LENGTH(COALESCE(resend_id, '')) + " +
+        "LENGTH(COALESCE(delivery_status, '')) + LENGTH(COALESCE(content_type, '')) + " +
+        "LENGTH(COALESCE(error, '')) + 96), 0) AS b FROM emails"
+      ),
+    ]);
+    const rows = (i) => (results && results[i] && results[i].results ? results[i].results[0] : null);
+    const a = rows(0);
     out.files = (a && a.n) || 0;
     out.attachmentBytes = (a && a.b) || 0;
-  } catch {}
-  // The saved limit — the Size limit field writes it here as megabytes.
-  // Nothing stored (or an unreadable value) keeps the default cap.
-  try {
-    const c = await env.DB.prepare(
-      "SELECT value FROM settings WHERE key = 'db_cap_mb'"
-    ).first();
+    // The saved limit — the Size limit field writes it here as megabytes.
+    // Nothing stored (or an unreadable value) keeps the default cap.
+    const c = rows(1);
     const mb = Number(c && c.value);
     if (mb > 0) {
       out.capBytes = mb * 1024 * 1024;
       out.capIsDefault = false;
     }
-  } catch {}
-  try {
-    const t = await env.DB.prepare(
-      "SELECT COALESCE(SUM(" +
-      "LENGTH(COALESCE(body, '')) + LENGTH(COALESCE(subject, '')) + " +
-      "LENGTH(COALESCE(to_addresses, '')) + LENGTH(COALESCE(cc_addresses, '')) + " +
-      "LENGTH(COALESCE(bcc_addresses, '')) + LENGTH(COALESCE(from_address, '')) + " +
-      "LENGTH(COALESCE(reply_to, '')) + LENGTH(COALESCE(resend_id, '')) + " +
-      "LENGTH(COALESCE(delivery_status, '')) + LENGTH(COALESCE(content_type, '')) + " +
-      "LENGTH(COALESCE(error, '')) + 96), 0) AS b FROM emails"
-    ).first();
+    const t = rows(2);
     out.textBytes = (t && t.b) || 0;
   } catch {}
   try {
-    const pc = await env.DB.prepare("PRAGMA page_count").first();
-    const ps = await env.DB.prepare("PRAGMA page_size").first();
+    const [pc, ps] = await Promise.all([
+      env.DB.prepare("PRAGMA page_count").first(),
+      env.DB.prepare("PRAGMA page_size").first(),
+    ]);
     const pageCount = pc ? Number(pc.page_count !== undefined ? pc.page_count : Object.values(pc)[0]) : 0;
     const pageSize = ps ? Number(ps.page_size !== undefined ? ps.page_size : Object.values(ps)[0]) : 0;
     if (pageCount > 0 && pageSize > 0) out.dbBytes = pageCount * pageSize;
@@ -2710,12 +2784,24 @@ function dayMatches(a, z) {
   return false;
 }
 
-// The occurrence key of a schedule right now: "YYYY-MM-DDTHH:MM" in its
+// The occurrence key of a schedule right now. Interval schedules work in
+// slots: anchor + k × interval_minutes, keyed "i<slot>@<anchor>" — the
+// first tick inside a new slot fires, later ticks in the same slot see the
+// claimed key and do nothing. Calendar schedules key "dateTHH:MM" in their
 // own zone, but only when today is a scheduled day AND the scheduled
-// minute has already arrived. Any other moment yields null. Storing the
-// key of the last fired occurrence makes the send idempotent — a second
-// cron tick in the same minute, or a Run-now button, never duplicates it.
+// minute has already arrived. Storing the fired key makes every send
+// idempotent — a second cron tick in the same minute, or a Run-now button,
+// never duplicates it.
 function occurrenceKeyFor(a) {
+  if (a.freq === "interval") {
+    const M = Number(a.interval_minutes) || 0;
+    const anchor = Number(a.interval_anchor) || 0;
+    if (M < 1 || anchor < 1) return null;
+    const nowMin = Math.floor(Date.now() / 60000);
+    const slot = Math.floor((nowMin - anchor) / M);
+    if (slot < 0) return null; // clock skew / just saved
+    return "i" + slot + "@" + anchor;
+  }
   const z = zonedNow(a.tz);
   if (!z) return null;
   if (!dayMatches(a, z)) return null;
@@ -2750,6 +2836,19 @@ function nextRunFor(a) {
 }
 
 function scheduleText(a) {
+  if (a.freq === "interval") {
+    const M = Number(a.interval_minutes) || 0;
+    if (M < 1) return "Custom interval";
+    if (M % 1440 === 0) {
+      const d = M / 1440;
+      return "Every " + d + " day" + (d === 1 ? "" : "s") + " (custom interval)";
+    }
+    if (M % 60 === 0) {
+      const h = M / 60;
+      return "Every " + h + " hour" + (h === 1 ? "" : "s") + " (custom interval)";
+    }
+    return "Every " + M + " minute" + (M === 1 ? "" : "s") + " (custom interval)";
+  }
   const zone = a.tz || "UTC";
   if (a.freq === "daily") return "Every day at " + a.time + " (" + zone + ")";
   if (a.freq === "weekly") {
@@ -2760,6 +2859,15 @@ function scheduleText(a) {
 }
 
 function nextRunText(a) {
+  if (a.freq === "interval") {
+    const M = Number(a.interval_minutes) || 0;
+    const anchor = Number(a.interval_anchor) || 0;
+    if (M < 1 || anchor < 1) return null;
+    const nowMin = Math.floor(Date.now() / 60000);
+    const slot = Math.max(0, Math.floor((nowMin - anchor) / M));
+    const next = new Date((anchor + (slot + 1) * M) * 60000);
+    return next.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  }
   const next = nextRunFor(a);
   if (!next) return null;
   const hh = ("0" + next.hh).slice(-2);
@@ -2946,9 +3054,11 @@ const ICON_AUTOMATION =
 
 // Restores the saved theme before first paint, and flips it on any click of
 // #theme-toggle (the shell and the login page both carry that button).
-// The same script also powers the login page's small conveniences — the
-// show/hide password toggle and a one-shot submit guard — wired to their
-// element ids, so pages without them are untouched.
+// The login page's conveniences — the show/hide password toggle and the
+// one-shot submit guard — are wired through the same delegated listeners:
+// this script runs in <head>, before the login form exists, so anything
+// attached by element id at parse time never fires (that is exactly why
+// the "Show" button used to do nothing).
 const THEME_SCRIPT = `<script>
 (function () {
   try {
@@ -2957,6 +3067,15 @@ const THEME_SCRIPT = `<script>
       document.documentElement.setAttribute("data-theme", t);
     }
   } catch (e) {}
+  function togglePassword(btn) {
+    var input = document.getElementById("password");
+    if (!input) return;
+    var show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.textContent = show ? "Hide" : "Show";
+    btn.setAttribute("aria-pressed", show ? "true" : "false");
+    input.focus();
+  }
   document.addEventListener("click", function (e) {
     var el = e.target;
     while (el && el.nodeType === 1) {
@@ -2967,35 +3086,29 @@ const THEME_SCRIPT = `<script>
         try { localStorage.setItem("outbox-theme", next); } catch (err) {}
         return;
       }
+      if (el.id === "pw-toggle") {
+        togglePassword(el);
+        return;
+      }
       if (el === document.body) return;
       el = el.parentNode;
     }
   });
-  // Login page only: reveal/hide the password field...
-  var pwToggle = document.getElementById("pw-toggle");
-  if (pwToggle) {
-    pwToggle.addEventListener("click", function () {
-      var input = document.getElementById("password");
-      if (!input) return;
-      var show = input.type === "password";
-      input.type = show ? "text" : "password";
-      pwToggle.textContent = show ? "Hide" : "Show";
-      pwToggle.setAttribute("aria-pressed", show ? "true" : "false");
-      input.focus();
-    });
-    // ...and make double-submit impossible: the button locks the moment
-    // the form is sent the first time.
-    var form = document.getElementById("login-form");
-    if (form) {
-      form.addEventListener("submit", function () {
-        var b = form.querySelector('button[type="submit"]');
-        if (b) {
-          b.disabled = true;
-          b.textContent = "Signing in\\u2026";
-        }
-      });
-    }
-  }
+  // Double-submit guard: submit bubbles to the document, so this catches
+  // the login form whenever it is sent. A timeout re-arms the button if
+  // the request dies without navigating away.
+  document.addEventListener("submit", function (e) {
+    var f = e.target;
+    if (!f || f.id !== "login-form") return;
+    var b = f.querySelector('button[type="submit"]');
+    if (!b) return;
+    b.disabled = true;
+    b.textContent = "Signing in\\u2026";
+    setTimeout(function () {
+      b.disabled = false;
+      b.textContent = "Log in";
+    }, 4000);
+  });
 })();
 </script>`;
 
@@ -4080,7 +4193,7 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
             "</div>" +
             '<div class="auto-meta muted">' + escapeHtml(a.sched) + " &middot; to " + escapeHtml(a.target) + "</div>" +
             '<div class="auto-meta muted">' +
-            (a.next ? "Next run: " + escapeHtml(a.next) + " &middot; " : "") +
+            (a.active && a.next ? "Next run: " + escapeHtml(a.next) + " &middot; " : "") +
             escapeHtml(lastLine) + "</div>" +
             "</div>" +
             '<div class="auto-actions">' +
@@ -4096,7 +4209,7 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
 
   const content =
     '<div class="page-head"><h1>Automation</h1>' +
-    '<p class="sub">Mailing lists and scheduled sends. Schedules follow their own timezone and are checked every minute.</p></div>' +
+    '<p class="sub">Mailing lists and scheduled sends. Calendar schedules follow their own timezone; custom intervals run from the moment you save. Everything is checked every minute.</p></div>' +
     '<div class="card">' +
     "<h2>Mailing lists</h2>" +
     '<form id="list-form"><div class="add-row">' +
@@ -4134,11 +4247,19 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
         '<label>Schedule</label>' +
         '<div class="sched-row">' +
         '<select id="auto-freq" aria-label="Frequency">' +
-        '<option value="weekly">Weekly</option><option value="daily">Daily</option><option value="monthly">Monthly</option></select>' +
+        '<option value="weekly">Weekly</option><option value="daily">Daily</option><option value="monthly">Monthly</option>' +
+        '<option value="interval">Custom interval</option></select>' +
         '<select id="auto-weekday" aria-label="Weekday">' + dowOptions + "</select>" +
         '<input id="auto-monthday" type="number" min="1" max="28" value="1" aria-label="Day of month" hidden>' +
         '<input id="auto-time" type="time" value="09:00" aria-label="Time of day">' +
         '<select id="auto-tz" aria-label="Timezone">' + tzOptions + "</select>" +
+        "</div>" +
+        '<div class="sched-row" id="interval-row" hidden>' +
+        '<input id="auto-interval-value" type="number" min="1" max="43200" value="6" aria-label="Interval length">' +
+        '<select id="auto-interval-unit" aria-label="Interval unit">' +
+        '<option value="60">Hours</option><option value="1">Minutes</option><option value="1440">Days</option>' +
+        "</select>" +
+        '<span class="muted interval-hint">First send one interval after saving; editing the interval restarts the clock.</span>' +
         "</div>" +
         '<label class="checkrow"><input type="checkbox" id="auto-active" checked> Active</label>' +
         '<div class="auto-form-foot">' +
@@ -4212,6 +4333,7 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
   .from-row select { flex: 0 1 auto; max-width: 100%; }
   .sched-row { display: flex; gap: 8px; flex-wrap: wrap; }
   .sched-row select, .sched-row input { width: auto; flex: 1 1 110px; min-width: 0; }
+  .sched-row .interval-hint { flex: 1 1 100%; font-size: 12px; align-self: center; }
   #auto-weekday { flex: 1.4 1 150px; }
   #auto-tz { flex: 1.6 1 180px; }
   .checkrow { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin: 16px 0 0; cursor: pointer; }
@@ -4408,8 +4530,15 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
   }
   function syncFreq() {
     if (!freqSel) return;
-    if (weekdaySel) weekdaySel.hidden = freqSel.value !== "weekly";
-    if (monthdayBox) monthdayBox.hidden = freqSel.value !== "monthly";
+    var f = freqSel.value;
+    if (weekdaySel) weekdaySel.hidden = f !== "weekly";
+    if (monthdayBox) monthdayBox.hidden = f !== "monthly";
+    var timeBox = document.getElementById("auto-time");
+    var tzBox = document.getElementById("auto-tz");
+    var ivRow = document.getElementById("interval-row");
+    if (timeBox) timeBox.hidden = f === "interval";
+    if (tzBox) tzBox.hidden = f === "interval";
+    if (ivRow) ivRow.hidden = f !== "interval";
   }
   if (targetSel) targetSel.addEventListener("change", syncTarget);
   if (freqSel) freqSel.addEventListener("change", syncFreq);
@@ -4456,8 +4585,20 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
     freqSel.value = a.freq || "weekly";
     if (a.weekday !== null && a.weekday !== undefined) weekdaySel.value = String(a.weekday);
     if (a.monthday !== null && a.monthday !== undefined) monthdayBox.value = String(a.monthday);
+    if (freqSel.value === "interval") {
+      var ivm = Number(a.interval_minutes) || 60;
+      var iUnit = "1", iVal = ivm;
+      if (ivm > 0 && ivm % 1440 === 0) { iUnit = "1440"; iVal = ivm / 1440; }
+      else if (ivm > 0 && ivm % 60 === 0) { iUnit = "60"; iVal = ivm / 60; }
+      document.getElementById("auto-interval-value").value = iVal;
+      document.getElementById("auto-interval-unit").value = iUnit;
+    }
     document.getElementById("auto-time").value = a.time || "09:00";
     tzSel.value = a.tz || "UTC";
+    // Re-sync the field visibility: fillForm can run long after the page
+    // loaded, and the frequency selects only re-sync on change events —
+    // without this, editing a Monthly schedule showed Weekly's fields.
+    syncFreq();
     document.getElementById("auto-active").checked = !!a.active;
     submitBtn.textContent = "Save changes";
     cancelBtn.hidden = false;
@@ -4499,6 +4640,11 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
       } else {
         payload.list_id = Number(String(targetSel.value).slice(4));
         payload.to_addresses = "";
+      }
+      if (freqSel.value === "interval") {
+        payload.interval_minutes =
+          Number(document.getElementById("auto-interval-value").value) *
+          Number(document.getElementById("auto-interval-unit").value);
       }
       var domSel2 = document.getElementById("auto-from-domain");
       if (domSel2) payload.from_domain = domSel2.value;
