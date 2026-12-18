@@ -5,7 +5,8 @@ domains: a compose form (To, CC and BCC) with live HTML preview and file
 attachments of any type, a complete send history in D1 with rendered previews
 and downloadable attachments, whole-archive search, one-click CSV export and
 import, an Automation tab — mailing lists plus scheduled sends ("every
-Wednesday at 09:00, my timezone") fired by a Cloudflare cron trigger — and a
+Wednesday at 09:00, my timezone", or "every 6 hours" on a custom
+interval) fired by a Cloudflare cron trigger — and a
 usage dashboard that reads live from Resend so the numbers always match the
 provider's, with a database storage meter showing how much of D1 the archive
 occupies and how much is left. All five pages share one redesigned dashboard
@@ -101,12 +102,18 @@ earlier build decoded the cookie's signature incorrectly, so no session
 ever validated and the login screen looped forever — fixed in this
 release). The post-login destination is checked to be a same-site path
 (including the backslash trick browsers normalize into `//`, so it can
-never redirect off site). The login screen itself gained a show/hide
-password toggle and a one-shot submit guard — the button locks the moment
-the form is first sent, so a double click cannot post twice — and both
-degrade gracefully without JavaScript. The cookie's signing key is
-derived from the password, so changing `PASSWORD` immediately logs out
-every browser everywhere. A "Log out" link appears in the sidebar.
+never redirect off site). The login screen's show/hide password toggle
+and one-shot submit guard — the button locks the moment the form is first
+sent, so a double click cannot post twice — are wired by event
+delegation, which fixes an earlier build where both were attached before
+the form existed in the page and clicking "Show" silently did nothing;
+both still degrade gracefully without JavaScript. The cookie carries
+`Secure` only when the app is actually served over https, so a correct
+password now keeps you logged in on plain-HTTP origins too (`wrangler
+dev`, http previews) instead of looping back to the login screen. The
+cookie's signing key is derived from the password, so changing
+`PASSWORD` immediately logs out every browser everywhere. A "Log out"
+link appears in the sidebar.
 
 **Token (`AUTH_TOKEN` secret).** Pages require `?token=…`; API calls
 require the `X-Auth-Token` header. Handy for curl and scripts, and for
@@ -304,10 +311,25 @@ your browser's own. "Every Wednesday at 09:00, Asia/Shanghai" is a
 weekly schedule with Wednesday and 09:00 picked. New schedules start
 **Active**; the checkbox turns one off before it ever runs.
 
+**Custom intervals** are the fourth frequency. Pick *Custom interval* and
+the form swaps the weekday, time and timezone fields for a length + unit
+pair — minutes, hours or days, anywhere from 1 minute to 30 days. The
+cadence is anchored to the moment you save: the first send goes out one
+full interval later ("every 6 hours" saved at 14:23 fires at 20:23,
+02:23, …), and the task row's next-run line shows that exact moment in
+UTC. Editing the interval itself re-anchors the clock — the new cadence
+starts from the save — while editing the message, audience or anything
+else leaves it untouched. Interval schedules ignore timezones by design,
+so that field is hidden for them, and saving never fires an immediate
+send.
+
 Each schedule row shows the summary ("Every Wednesday at 09:00
 (Asia/Shanghai)"), its audience, the **next run** computed from the
-current time in the schedule's own zone, and the last result (sent /
-failed counts, or the error Resend returned). The row buttons:
+current time in the schedule's own zone (interval schedules show the
+exact UTC moment of their next slot instead), and the last result (sent /
+failed counts, or the error Resend returned). Only active schedules
+carry a next-run line — a paused one stops advertising a run it will not
+make. The row buttons:
 **Run now** sends immediately — a manual test that does not touch the
 schedule's rhythm — **Pause**/**Resume** flips the Active flag without
 touching anything else, **Edit** loads the schedule back into the form
@@ -436,7 +458,14 @@ rule and the scheduled minute has arrived, claims the occurrence key
 double-send guard — and calls Resend in 50-recipient batches, logging
 each batch through the same writer the compose form uses, tagged
 `source = "automation"`. Run-now reuses the identical send path but
-deliberately leaves the occurrence key alone. Validation on add/update
+deliberately leaves the occurrence key alone. Custom intervals run on a
+separate slot rule instead of the calendar: the schedule stores an anchor
+(the minute it was saved) and a length in minutes, each slot
+`anchor + k × length` gets a key claimed exactly like a calendar
+occurrence, so the first send lands one full interval after the save and
+no tick can double-send. Switching a schedule into or out of interval
+mode — or changing the length — re-anchors it and pre-claims slot zero,
+so saving never fires an immediate send. Validation on add/update
 mirrors the compose rules: recipient format and caps, sender domain
 against the stored list, Reply-To format, weekday 0–6, month-day 1–28,
 `HH:MM` 24-hour time, and the timezone checked through `Intl` itself.
@@ -601,6 +630,14 @@ no script block: its auto-submit is one inline `onchange` attribute.
     a monthly one on day 15 — the summaries read "Monthly on day 15 at
     ..." and each row keeps its own next-run line. Deleting the list a
     schedule targets is refused with a count of the schedules involved.
+24. Set one more schedule as **Custom interval** — say every 2 hours. The
+    form swaps the weekday/time/timezone fields for a length + unit pair;
+    the row reads "Every 2 hours (custom interval)" with a next-run line
+    exactly one interval after you saved, and nothing fires immediately.
+    Edit the length to 3 hours — the next-run line re-anchors from the
+    new save. Pause the schedule — the next-run line disappears; Resume
+    brings it back. Run now sends a manual copy without moving the
+    schedule.
 
 ---
 
@@ -616,8 +653,9 @@ no script block: its auto-submit is one inline `onchange` attribute.
 - Login has no lockout: the half-second delay on a wrong password slows
   brute force but doesn't stop it. Pick a long password.
 - Sessions can't be revoked individually — only all at once, by changing
-  `PASSWORD`. The cookie is `Secure`, so over plain HTTP (e.g.
-  `wrangler dev`) some browsers won't store it.
+  `PASSWORD`. The cookie carries `Secure` only when the app is actually
+  served over https (so plain-HTTP `wrangler dev` works); production
+  deployments are https, where it is always set.
 - Logging out is a plain GET link, so anything that gets your browser to
   follow a `/logout` link logs you out — an annoyance, not a leak.
 - Domains can only be added at `/domains`, which needs the `DB` binding —
@@ -669,7 +707,13 @@ no script block: its auto-submit is one inline `onchange` attribute.
   nothing is due. If the Worker misses the whole scheduled day (deploy
   downtime), that occurrence is skipped, not queued; a schedule can
   also fire late the same day if the Worker returns before midnight in
-  its own zone.
+  its own zone. Interval schedules behave the same way one slot later:
+  a missed slot is skipped, the current slot fires when the Worker
+  returns.
+- Interval cadences are anchored to the save, not to a clock time: "every
+  6 hours" saved at 14:23 sends at 20:23, 02:23 and so on. There is no
+  timezone to offset it with — that is by design; if you need a specific
+  hour, use Daily with a time instead.
 - Scheduled sends carry no attachments, no per-recipient customization
   and no open/click tracking — the message is sent verbatim to every
   member of the chosen list (or the custom address set), in batches of
