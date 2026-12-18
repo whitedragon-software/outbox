@@ -146,6 +146,32 @@ const SESSION_MAX_AGE_S = 30 * 24 * 60 * 60;
 const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_S * 1000;
 const LOGIN_FAIL_DELAY_MS = 500;
 
+// --- Automation (0.13.0): mailing lists and scheduled sends -------------
+// The Automation tab keeps two things: mailing lists (named groups of
+// recipient addresses) and scheduled sends (a message plus a schedule —
+// daily, weekly on a chosen weekday like "every Wednesday", or monthly on
+// a chosen day, at a chosen time in a chosen timezone). A Cloudflare cron
+// trigger fires the Worker's scheduled() handler every minute; the
+// handler checks every active schedule against the wall clock in its own
+// timezone and sends the ones that are due, in batches of 50 recipients.
+const MAX_LIST_MEMBERS = 500;   // per list; keeps a run inside cron limits
+const DOW_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+// Curated timezone choices for the form's dropdown; the server accepts
+// any IANA zone (validated through Intl), and the form adds the browser's
+// own zone on top of this list when it is not already there.
+const TZ_CHOICES = [
+  "UTC",
+  "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Taipei", "Asia/Tokyo", "Asia/Seoul",
+  "Asia/Singapore", "Asia/Bangkok", "Asia/Kolkata", "Asia/Dubai",
+  "Europe/London", "Europe/Paris", "Europe/Berlin", "Europe/Madrid", "Europe/Moscow",
+  "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+  "America/Toronto", "America/Mexico_City", "America/Sao_Paulo",
+  "Australia/Sydney", "Australia/Melbourne", "Pacific/Auckland",
+];
+
+const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -410,6 +436,66 @@ async function ensureSchema(env) {
     if (!String(e.message || e).includes("duplicate column")) throw e;
   }
 
+  // The emails.source column (0.13.0): what sent the message — "compose",
+  // "api" or "automation". Shows on /sent as a "Scheduled" marker for
+  // automation sends; the CSV export keeps its 14 columns, so the marker
+  // is deliberately not part of the export/import round-trip.
+  try {
+    await env.DB.prepare("ALTER TABLE emails ADD COLUMN source TEXT").run();
+  } catch (e) {
+    if (!String(e.message || e).includes("duplicate column")) throw e;
+  }
+
+  // Automation (0.13.0): mailing lists, their members and scheduled sends.
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS lists (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+      "name TEXT NOT NULL UNIQUE, " +
+      "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
+      ")"
+  ).run();
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS list_members (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+      "list_id INTEGER NOT NULL, " +
+      "email TEXT NOT NULL, " +
+      "created_at TEXT NOT NULL DEFAULT (datetime('now')), " +
+      "UNIQUE(list_id, email)" +
+      ")"
+  ).run();
+  await env.DB.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_list_members_list ON list_members (list_id)"
+  ).run();
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS automations (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+      "name TEXT NOT NULL, " +
+      "subject TEXT NOT NULL, " +
+      "body TEXT NOT NULL, " +
+      "content_type TEXT NOT NULL DEFAULT 'text', " +
+      "from_name TEXT, " +
+      "from_local TEXT NOT NULL DEFAULT 'noreply', " +
+      "from_domain TEXT NOT NULL, " +
+      "reply_to TEXT, " +
+      "list_id INTEGER, " +
+      "to_addresses TEXT, " +
+      "freq TEXT NOT NULL DEFAULT 'weekly', " +
+      "weekday INTEGER, " +
+      "monthday INTEGER, " +
+      "time TEXT NOT NULL DEFAULT '09:00', " +
+      "tz TEXT NOT NULL DEFAULT 'UTC', " +
+      "active INTEGER NOT NULL DEFAULT 1, " +
+      "last_run_key TEXT, " +
+      "last_run_at TEXT, " +
+      "last_status TEXT, " +
+      "last_error TEXT, " +
+      "last_sent INTEGER NOT NULL DEFAULT 0, " +
+      "last_failed INTEGER NOT NULL DEFAULT 0, " +
+      "run_count INTEGER NOT NULL DEFAULT 0, " +
+      "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
+      ")"
+  ).run();
+
   schemaReady = true;
 }
 
@@ -432,6 +518,15 @@ async function getDomains(env) {
 
 // --- Routing ------------------------------------------------------------
 export default {
+  // Cron trigger entry point (0.13.0): pair the deploy with a
+  // "* * * * *" trigger (dashboard: Settings → Trigger events → Cron
+  // triggers, or "triggers": {"crons": ["* * * * *"]} in wrangler.jsonc)
+  // and every minute this checks every active schedule in its own
+  // timezone and sends the ones that are due.
+  async scheduled(event, env, ctx) {
+    await runDueAutomations(env);
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     const showLogout = !!env.PASSWORD;
@@ -989,6 +1084,389 @@ export default {
       return json({ success: true });
     }
 
+    // --- Automation (0.13.0): mailing lists + scheduled sends ------------
+
+    // The Automation tab
+    if (request.method === "GET" && url.pathname === "/automation") {
+      const denied = await requirePage(request, env, url);
+      if (denied) return denied;
+      const token = url.searchParams.get("token") || "";
+
+      if (!env.DB) {
+        const content =
+          '<div class="page-head"><h1>Automation</h1></div>' +
+          '<div class="card">' +
+          '<div class="warn">Automation needs a D1 database bound as DB.</div>' +
+          '<p class="muted">Bind a database, then set up mailing lists and scheduled sends here.</p>' +
+          "</div>";
+        return new Response(
+          renderShell({
+            title: "Automation — Outbox",
+            active: "automation",
+            token: token,
+            domains: [],
+            showLogout: showLogout,
+            content: content,
+          }),
+          { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+        );
+      }
+
+      await ensureSchema(env);
+      let domains = [];
+      let lists = [];
+      let memberRows = [];
+      let autoRows = [];
+      try {
+        const reads = await Promise.all([
+          getDomains(env),
+          env.DB.prepare("SELECT * FROM lists ORDER BY id ASC").all(),
+          env.DB.prepare("SELECT id, list_id, email, created_at FROM list_members ORDER BY list_id, id ASC").all(),
+          env.DB.prepare("SELECT * FROM automations ORDER BY id DESC").all(),
+        ]);
+        domains = reads[0];
+        lists = reads[1].results || [];
+        memberRows = reads[2].results || [];
+        autoRows = reads[3].results || [];
+      } catch (err) {
+        return new Response("Failed to read from D1: " + err.message, { status: 500 });
+      }
+
+      const members = {};
+      const listCounts = {};
+      for (const m of memberRows) {
+        if (!members[m.list_id]) members[m.list_id] = [];
+        members[m.list_id].push(m);
+        listCounts[m.list_id] = (listCounts[m.list_id] || 0) + 1;
+      }
+      const autos = autoRows.map(function (a) {
+        let target;
+        if (a.list_id) {
+          const l = lists.find(function (x) { return x.id === a.list_id; });
+          const n = listCounts[a.list_id] || 0;
+          target = (l ? l.name : "deleted list #" + a.list_id) + " · " + n + " member" + (n === 1 ? "" : "s");
+        } else {
+          target = String(a.to_addresses || "");
+        }
+        return Object.assign({}, a, {
+          sched: scheduleText(a),
+          next: nextRunText(a),
+          target: target,
+        });
+      });
+
+      return new Response(renderAutomationPage(domains, lists, members, autos, token, showLogout), {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+
+    // Create a scheduled send
+    if (request.method === "POST" && url.pathname === "/automation/add") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.RESEND_KEY) return json({ success: false, error: "RESEND_KEY is not set." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const parsed = await automationFromBody(env, body, null);
+      if (parsed.error) return json({ success: false, error: parsed.error }, 400);
+      const f = parsed.fields;
+      try {
+        await env.DB.prepare(
+          "INSERT INTO automations (name, subject, body, content_type, from_name, from_local, from_domain, reply_to, list_id, to_addresses, freq, weekday, monthday, time, tz, active) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).bind(
+          f.name, f.subject, f.body, f.content_type, f.from_name || null, f.from_local,
+          f.from_domain, f.reply_to || null, f.list_id, f.to_addresses,
+          f.freq, f.weekday, f.monthday, f.time, f.tz, f.active
+        ).run();
+      } catch (err) {
+        return json({ success: false, error: "Could not save the schedule: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    // Edit a scheduled send (the full form) or flip its Active flag
+    if (request.method === "POST" && url.pathname === "/automation/update") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.RESEND_KEY) return json({ success: false, error: "RESEND_KEY is not set." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      if (isNaN(id)) return json({ success: false, error: "Which schedule?" }, 400);
+      let existing = null;
+      try {
+        existing = await env.DB.prepare("SELECT * FROM automations WHERE id = ?").bind(id).first();
+      } catch (err) {
+        return json({ success: false, error: "Could not read the schedule: " + err.message }, 500);
+      }
+      if (!existing) return json({ success: false, error: "That schedule no longer exists." }, 404);
+      const parsed = await automationFromBody(env, body, existing);
+      if (parsed.error) return json({ success: false, error: parsed.error }, 400);
+      const f = parsed.fields;
+      try {
+        await env.DB.prepare(
+          "UPDATE automations SET name = ?, subject = ?, body = ?, content_type = ?, from_name = ?, " +
+          "from_local = ?, from_domain = ?, reply_to = ?, list_id = ?, to_addresses = ?, freq = ?, " +
+          "weekday = ?, monthday = ?, time = ?, tz = ?, active = ? WHERE id = ?"
+        ).bind(
+          f.name, f.subject, f.body, f.content_type, f.from_name || null, f.from_local,
+          f.from_domain, f.reply_to || null, f.list_id, f.to_addresses,
+          f.freq, f.weekday, f.monthday, f.time, f.tz, f.active, id
+        ).run();
+      } catch (err) {
+        return json({ success: false, error: "Could not save the schedule: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    // Delete a scheduled send
+    if (request.method === "POST" && url.pathname === "/automation/remove") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      if (isNaN(id)) return json({ success: false, error: "Which schedule?" }, 400);
+      try {
+        const result = await env.DB.prepare("DELETE FROM automations WHERE id = ?").bind(id).run();
+        if (!result.meta || !result.meta.changes) {
+          return json({ success: false, error: "That schedule no longer exists." }, 404);
+        }
+      } catch (err) {
+        return json({ success: false, error: "Could not delete the schedule: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    // Run a scheduled send right now (a manual test send — it does not
+    // touch the occurrence key, so the schedule itself keeps its rhythm)
+    if (request.method === "POST" && url.pathname === "/automation/run") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.RESEND_KEY) return json({ success: false, error: "RESEND_KEY is not set." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      if (isNaN(id)) return json({ success: false, error: "Which schedule?" }, 400);
+      let a = null;
+      try {
+        a = await env.DB.prepare("SELECT * FROM automations WHERE id = ?").bind(id).first();
+      } catch (err) {
+        return json({ success: false, error: "Could not read the schedule: " + err.message }, 500);
+      }
+      if (!a) return json({ success: false, error: "That schedule no longer exists." }, 404);
+      const outcome = await runAutomation(env, a);
+      await recordRun(env, a, outcome);
+      return json({
+        success: true,
+        sent: outcome.sent,
+        failed: outcome.failed,
+        error: outcome.error || null,
+      });
+    }
+
+    // Create a mailing list
+    if (request.method === "POST" && url.pathname === "/lists/add") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const name = String((body && body.name) || "").trim();
+      if (!name || name.length > 80) {
+        return json({ success: false, error: "Give the list a name (up to 80 characters)." }, 400);
+      }
+      try {
+        await env.DB.prepare("INSERT INTO lists (name) VALUES (?)").bind(name).run();
+      } catch (err) {
+        if (String(err.message || err).includes("UNIQUE")) {
+          return json({ success: false, error: "A list called " + JSON.stringify(name) + " already exists." }, 400);
+        }
+        return json({ success: false, error: "Could not save the list: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    // Delete a mailing list — refused while a schedule still targets it
+    if (request.method === "POST" && url.pathname === "/lists/remove") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      if (isNaN(id)) return json({ success: false, error: "Which list?" }, 400);
+      try {
+        const used = await env.DB.prepare("SELECT COUNT(*) AS c FROM automations WHERE list_id = ?")
+          .bind(id).first();
+        if (used && used.c) {
+          return json(
+            { success: false, error: used.c + " scheduled send" + (used.c === 1 ? "" : "s") + " still target" + (used.c === 1 ? "s" : "") + " this list — retarget or delete " + (used.c === 1 ? "it" : "them") + " first." },
+            400
+          );
+        }
+        const batch = [
+          env.DB.prepare("DELETE FROM list_members WHERE list_id = ?").bind(id),
+          env.DB.prepare("DELETE FROM lists WHERE id = ?").bind(id),
+        ];
+        const results = await env.DB.batch(batch);
+        if (!results[1].meta || !results[1].meta.changes) {
+          return json({ success: false, error: "That list no longer exists." }, 404);
+        }
+      } catch (err) {
+        return json({ success: false, error: "Could not delete the list: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    // Add members to a mailing list — comma-, semicolon- or newline-
+    // separated, any mix. Valid addresses are inserted (duplicates
+    // silently skipped), the rest are reported back with reasons.
+    if (request.method === "POST" && url.pathname === "/lists/members/add") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const listId = parseInt(body && body.list_id, 10);
+      if (isNaN(listId)) return json({ success: false, error: "Which list?" }, 400);
+      let list = null;
+      try {
+        list = await env.DB.prepare("SELECT id FROM lists WHERE id = ?").bind(listId).first();
+      } catch (err) {
+        return json({ success: false, error: "Could not read the list: " + err.message }, 500);
+      }
+      if (!list) return json({ success: false, error: "That list no longer exists." }, 404);
+
+      const pieces = String((body && body.emails) || "")
+        .split(/[\s,;]+/)
+        .map(function (s) { return s.trim(); })
+        .filter(Boolean);
+      if (pieces.length === 0) {
+        return json({ success: false, error: "Paste at least one email address." }, 400);
+      }
+      const invalid = [];
+      const valid = [];
+      const seen = new Set();
+      for (const p of pieces) {
+        if (!EMAIL_RE.test(p)) { invalid.push(p); continue; }
+        const key = p.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        valid.push(key);
+      }
+
+      let added = 0;
+      let duplicates = 0;
+      try {
+        const countRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM list_members WHERE list_id = ?")
+          .bind(listId).first();
+        const current = countRow ? countRow.c || 0 : 0;
+        if (current + valid.length > MAX_LIST_MEMBERS) {
+          return json(
+            { success: false, error: "That would exceed the " + MAX_LIST_MEMBERS + "-member cap per list (currently " + current + ")." },
+            400
+          );
+        }
+        for (let i = 0; i < valid.length; i += 50) {
+          const chunk = valid.slice(i, i + 50);
+          const results = await env.DB.batch(
+            chunk.map(function (e) {
+              return env.DB.prepare("INSERT OR IGNORE INTO list_members (list_id, email) VALUES (?, ?)")
+                .bind(listId, e);
+            })
+          );
+          for (const r of results) {
+            if (r.meta && r.meta.changes) added++;
+            else duplicates++;
+          }
+        }
+      } catch (err) {
+        return json({ success: false, error: "Could not save the members: " + err.message }, 500);
+      }
+      return json({ success: true, added: added, duplicates: duplicates, invalid: invalid });
+    }
+
+    // Remove one member
+    if (request.method === "POST" && url.pathname === "/lists/members/remove") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      await ensureSchema(env);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      if (isNaN(id)) return json({ success: false, error: "Which member?" }, 400);
+      try {
+        const result = await env.DB.prepare("DELETE FROM list_members WHERE id = ?").bind(id).run();
+        if (!result.meta || !result.meta.changes) {
+          return json({ success: false, error: "That member no longer exists." }, 404);
+        }
+      } catch (err) {
+        return json({ success: false, error: "Could not remove the member: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    // CSV export of one mailing list's members (a plain link, authed like
+    // the pages so ?token= rides along).
+    if (request.method === "GET" && /^\/lists\/(\d+)\/export$/.test(url.pathname)) {
+      const denied = await requirePage(request, env, url);
+      if (denied) return denied;
+      if (!env.DB) {
+        return new Response("No D1 database is bound as DB.", {
+          status: 500,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      await ensureSchema(env);
+      const id = Number(/^\/lists\/(\d+)\/export$/.exec(url.pathname)[1]);
+      let list = null;
+      let rows = [];
+      try {
+        list = await env.DB.prepare("SELECT name FROM lists WHERE id = ?").bind(id).first();
+        const r = await env.DB.prepare("SELECT email, created_at FROM list_members WHERE list_id = ? ORDER BY id ASC")
+          .bind(id).all();
+        rows = r.results || [];
+      } catch (err) {
+        return new Response("Failed to read from D1: " + err.message, { status: 500 });
+      }
+      if (!list) return new Response("List not found", { status: 404 });
+
+      const lines = rows.map(function (r) {
+        return [r.email, r.created_at].map(csvField).join(",");
+      });
+      const csv = "\uFEFF" + ["email,added_at"].concat(lines).join("\r\n") + "\r\n";
+      const safeName = String(list.name).replace(/[^\w -]/g, "").trim().replace(/\s+/g, "-") || "list";
+      return new Response(csv, {
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="' + safeName + '-members.csv"',
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
     // The send endpoint
     if (request.method === "POST" && url.pathname === "/send") {
       return handleSend(request, env);
@@ -1247,7 +1725,7 @@ async function handleSend(request, env) {
   const contentType = html ? "html" : "text";
 
   const rowId = await logEmail(env, resendId, from, recipients, cc, bcc, replyTo,
-    subject, storedBody, contentType, status, errMsg);
+    subject, storedBody, contentType, status, errMsg, isMultipart ? "compose" : "api");
   const attachmentsSaved = files.length ? await storeAttachments(env, rowId, files) : true;
 
   const out = { success: status === "sent", id: resendId, saved: rowId !== null };
@@ -1280,23 +1758,136 @@ async function storeAttachments(env, rowId, files) {
 // Writes the message into D1 and returns the new row's id, so the
 // attachments can be linked to it. Returns null (without throwing) if the
 // database is unavailable, so a logging problem never breaks the send.
-async function logEmail(env, resendId, from, recipients, cc, bcc, replyTo, subject, body, contentType, status, error) {
+// source names what sent the message ("compose", "api", "automation");
+// null for rows imported from Resend or older builds.
+async function logEmail(env, resendId, from, recipients, cc, bcc, replyTo, subject, body, contentType, status, error, source) {
   if (!env.DB) return null;
   await ensureSchema(env);
   try {
     const result = await env.DB.prepare(
-      "INSERT INTO emails (resend_id, from_address, to_addresses, cc_addresses, bcc_addresses, reply_to, subject, body, content_type, status, error) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      "INSERT INTO emails (resend_id, from_address, to_addresses, cc_addresses, bcc_addresses, reply_to, subject, body, content_type, status, error, source) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
       .bind(resendId, from, recipients.join(", "),
         cc && cc.length ? cc.join(", ") : null,
         bcc && bcc.length ? bcc.join(", ") : null,
-        replyTo || null, subject, body, contentType, status, error)
+        replyTo || null, subject, body, contentType, status, error, source || null)
       .run();
     return result && result.meta && result.meta.last_row_id ? result.meta.last_row_id : null;
   } catch {
     return null;
   }
+}
+
+// Validates and normalizes the JSON body of /automation/add and
+// /automation/update against the same rules the Automation page enforces.
+// With `existing` (an automations row) the body may be partial — missing
+// fields keep their stored values, which is how the Active toggle works.
+// Returns { error } or { fields } ready for the INSERT/UPDATE.
+async function automationFromBody(env, body, existing) {
+  const b = body && typeof body === "object" ? body : {};
+  const merged = existing ? Object.assign({}, existing, b) : b;
+  const fields = {};
+
+  fields.name = String(merged.name || "").trim();
+  if (!fields.name || fields.name.length > 120) {
+    return { error: "Give the schedule a name (up to 120 characters)." };
+  }
+
+  fields.subject = String(merged.subject || "").trim();
+  if (!fields.subject) return { error: "Subject is required." };
+
+  fields.body = String(merged.body === undefined || merged.body === null ? "" : merged.body);
+  if (!fields.body.trim()) return { error: "Message cannot be empty." };
+
+  fields.content_type = merged.content_type === "html" ? "html" : "text";
+
+  fields.from_name = String(merged.from_name || "").trim().replace(/["<>]/g, "");
+  fields.from_local =
+    String(merged.from_local || "noreply").trim().toLowerCase().replace(/[^a-z0-9._-]/g, "") ||
+    "noreply";
+
+  const allowedDomains = await getDomains(env);
+  if (allowedDomains.length === 0) {
+    return { error: "No sending domains are configured — add one on the Domains page." };
+  }
+  fields.from_domain = String(merged.from_domain || allowedDomains[0]).trim().toLowerCase();
+  if (!allowedDomains.includes(fields.from_domain)) {
+    return { error: "from_domain must be one of: " + allowedDomains.join(", ") + "." };
+  }
+
+  fields.reply_to = String(merged.reply_to || "").trim();
+  if (fields.reply_to && !EMAIL_RE.test(fields.reply_to)) {
+    return { error: "Reply-To must be a valid email address." };
+  }
+
+  // Recipients: a mailing list id, or a custom comma-separated set.
+  const rawListId = merged.list_id;
+  const listId = parseInt(rawListId, 10);
+  if (rawListId !== undefined && rawListId !== null && String(rawListId) !== "" && !isNaN(listId)) {
+    let list = null;
+    try {
+      list = await env.DB.prepare("SELECT id FROM lists WHERE id = ?").bind(listId).first();
+    } catch (err) {
+      return { error: "Could not read the mailing list: " + err.message };
+    }
+    if (!list) return { error: "That mailing list no longer exists." };
+    fields.list_id = listId;
+    fields.to_addresses = null;
+  } else {
+    const custom = splitAddresses(merged.to_addresses);
+    if (custom.length === 0) {
+      return { error: "Pick a mailing list or enter at least one recipient address." };
+    }
+    if (!custom.every((e) => EMAIL_RE.test(e))) {
+      return { error: "Recipients must be valid email addresses." };
+    }
+    if (custom.length > MAX_RECIPIENTS) {
+      return {
+        error: "At most " + MAX_RECIPIENTS + " recipients here — for a bigger audience, use a mailing list.",
+      };
+    }
+    fields.list_id = null;
+    fields.to_addresses = custom.join(", ");
+  }
+
+  fields.freq = merged.freq === "daily" || merged.freq === "monthly" ? merged.freq : "weekly";
+  if (fields.freq === "weekly") {
+    const wd = parseInt(merged.weekday, 10);
+    if (isNaN(wd) || wd < 0 || wd > 6) {
+      return { error: "Weekday must be 0 (Sunday) through 6 (Saturday)." };
+    }
+    fields.weekday = wd;
+    fields.monthday = null;
+  } else if (fields.freq === "monthly") {
+    const md = parseInt(merged.monthday, 10);
+    if (isNaN(md) || md < 1 || md > 28) {
+      return { error: "Day of month must be 1 through 28 (safe in every month)." };
+    }
+    fields.monthday = md;
+    fields.weekday = null;
+  } else {
+    fields.weekday = null;
+    fields.monthday = null;
+  }
+
+  fields.time = String(merged.time || "").trim();
+  if (!TIME_RE.test(fields.time)) {
+    return { error: 'Time must look like "09:00" (24-hour).' };
+  }
+
+  fields.tz = String(merged.tz || "UTC").trim() || "UTC";
+  if (!validTz(fields.tz)) {
+    return { error: "That timezone is not a valid IANA zone (e.g. Asia/Shanghai)." };
+  }
+
+  if (merged.active === undefined || merged.active === null) {
+    fields.active = existing ? (existing.active ? 1 : 0) : 1;
+  } else {
+    fields.active = merged.active ? 1 : 0;
+  }
+
+  return { fields };
 }
 
 // --- CSV import (POST /sent/import) --------------------------------------
@@ -2061,6 +2652,247 @@ async function getStorageInfo(env) {
   return out;
 }
 
+// --- Automation engine ----------------------------------------------------
+// Schedules are evaluated in each automation's own timezone using Intl
+// (Workers ship full ICU). The wall clock in the target zone decides
+// everything: which day it is (weekday / day-of-month rules) and whether
+// the scheduled minute has arrived.
+
+function validTz(tz) {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The current (or given) instant broken into the parts that matter in a
+// zone: date key "YYYY-MM-DD", hour, minute, weekday (0 = Sunday).
+// Returns null for a zone Intl refuses, so callers can degrade safely.
+function zonedNow(tz, date) {
+  try {
+    const parts = {};
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "short",
+    });
+    for (const p of fmt.formatToParts(date || new Date())) parts[p.type] = p.value;
+    const dow = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[parts.weekday];
+    if (dow === undefined) return null;
+    return {
+      dateKey: parts.year + "-" + parts.month + "-" + parts.day,
+      hh: parseInt(parts.hour, 10),
+      mm: parseInt(parts.minute, 10),
+      dow: dow,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function timeMinutes(time) {
+  const m = TIME_RE.exec(String(time || ""));
+  if (!m) return -1;
+  return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+}
+
+function dayMatches(a, z) {
+  if (a.freq === "daily") return true;
+  if (a.freq === "weekly") return z.dow === a.weekday;
+  if (a.freq === "monthly") return parseInt(z.dateKey.slice(8, 10), 10) === a.monthday;
+  return false;
+}
+
+// The occurrence key of a schedule right now: "YYYY-MM-DDTHH:MM" in its
+// own zone, but only when today is a scheduled day AND the scheduled
+// minute has already arrived. Any other moment yields null. Storing the
+// key of the last fired occurrence makes the send idempotent — a second
+// cron tick in the same minute, or a Run-now button, never duplicates it.
+function occurrenceKeyFor(a) {
+  const z = zonedNow(a.tz);
+  if (!z) return null;
+  if (!dayMatches(a, z)) return null;
+  const sched = timeMinutes(a.time);
+  if (sched < 0 || z.hh * 60 + z.mm < sched) return null;
+  return z.dateKey + "T" + a.time;
+}
+
+// The next future occurrence, for display: walks forward day by day (a
+// day at a time, +1 minute so DST shifts can never repeat a date) until
+// a scheduled day with a time still ahead of now — today counts when the
+// minute has not passed yet.
+function nextRunFor(a) {
+  let cursor = new Date();
+  for (let i = 0; i < 400; i++) {
+    const z = zonedNow(a.tz, cursor);
+    if (!z) return null;
+    if (dayMatches(a, z)) {
+      const sched = timeMinutes(a.time);
+      if (sched >= 0 && (i > 0 || z.hh * 60 + z.mm < sched)) {
+        return {
+          dateKey: z.dateKey,
+          dow: z.dow,
+          hh: Math.floor(sched / 60),
+          mm: sched % 60,
+        };
+      }
+    }
+    cursor = new Date(cursor.getTime() + 24 * 3600 * 1000 + 60000);
+  }
+  return null;
+}
+
+function scheduleText(a) {
+  const zone = a.tz || "UTC";
+  if (a.freq === "daily") return "Every day at " + a.time + " (" + zone + ")";
+  if (a.freq === "weekly") {
+    const day = DOW_NAMES[a.weekday] || "?";
+    return "Every " + day + " at " + a.time + " (" + zone + ")";
+  }
+  return "Monthly on day " + a.monthday + " at " + a.time + " (" + zone + ")";
+}
+
+function nextRunText(a) {
+  const next = nextRunFor(a);
+  if (!next) return null;
+  const hh = ("0" + next.hh).slice(-2);
+  const mm = ("0" + next.mm).slice(-2);
+  return DOW_NAMES[next.dow] + " " + next.dateKey + " " + hh + ":" + mm + " (" + (a.tz || "UTC") + ")";
+}
+
+// Sends one automation's message to its audience: mailing list members or
+// custom addresses, in batches of 50 (Resend's per-message recipient
+// cap). Every batch is sent through Resend and logged in D1 with
+// source = "automation", so /sent shows them like any other message.
+// Returns { ok, sent, failed, error } — never throws.
+async function runAutomation(env, a) {
+  let recipients = [];
+  try {
+    if (a.list_id) {
+      const r = await env.DB.prepare(
+        "SELECT email FROM list_members WHERE list_id = ? ORDER BY id"
+      ).bind(a.list_id).all();
+      recipients = (r.results || [])
+        .map(function (row) { return String(row.email || "").trim(); })
+        .filter(function (e) { return e && EMAIL_RE.test(e); });
+      if (recipients.length === 0) {
+        return { ok: false, sent: 0, failed: 0, error: "Mailing list is empty — add members first." };
+      }
+    } else {
+      recipients = splitAddresses(a.to_addresses);
+      if (recipients.length === 0) {
+        return { ok: false, sent: 0, failed: 0, error: "No recipients configured." };
+      }
+    }
+  } catch (err) {
+    return { ok: false, sent: 0, failed: 0, error: "Could not read recipients: " + err.message };
+  }
+
+  const fromName = String(a.from_name || "").replace(/["<>]/g, "");
+  const from = fromName
+    ? fromName + " <" + a.from_local + "@" + a.from_domain + ">"
+    : a.from_local + "@" + a.from_domain;
+  const body = String(a.body || "");
+  const contentType = a.content_type === "html" ? "html" : "text";
+
+  let sent = 0;
+  let failed = 0;
+  let lastErr = null;
+  for (let i = 0; i < recipients.length; i += MAX_RECIPIENTS) {
+    const chunk = recipients.slice(i, i + MAX_RECIPIENTS);
+    const payload = { from, to: chunk, subject: String(a.subject || "") };
+    if (contentType === "html") payload.html = body;
+    else payload.text = body;
+    if (a.reply_to) payload.reply_to = a.reply_to;
+    try {
+      const res = await fetch(RESEND_ENDPOINT, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + env.RESEND_KEY,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        sent++;
+        await logEmail(env, (data && data.id) || null, from, chunk, [], [],
+          a.reply_to || null, a.subject, body, contentType, "sent", null, "automation");
+      } else {
+        failed++;
+        lastErr = (data && data.message) || "Resend returned HTTP " + res.status + ".";
+        await logEmail(env, null, from, chunk, [], [],
+          a.reply_to || null, a.subject, body, contentType, "failed", lastErr, "automation");
+      }
+    } catch (err) {
+      failed++;
+      lastErr = "Could not reach Resend: " + err.message;
+      await logEmail(env, null, from, chunk, [], [],
+        a.reply_to || null, a.subject, body, contentType, "failed", lastErr, "automation");
+    }
+  }
+  return { ok: failed === 0, sent, failed, error: lastErr };
+}
+
+// Records the outcome of a run on the automation row (best-effort).
+async function recordRun(env, a, outcome) {
+  try {
+    await env.DB.prepare(
+      "UPDATE automations SET last_status = ?, last_error = ?, last_sent = ?, last_failed = ?, " +
+      "run_count = run_count + 1 WHERE id = ?"
+    ).bind(
+      outcome.ok ? "ok" : "error",
+      outcome.error || null,
+      outcome.sent,
+      outcome.failed,
+      a.id
+    ).run();
+  } catch {
+    // never let bookkeeping break a run
+  }
+}
+
+// The cron tick: every active schedule is checked against the clock in
+// its own zone; the ones whose minute has arrived fire exactly once (the
+// occurrence key is claimed atomically before sending, so overlapping
+// ticks or a duplicate trigger cannot double-send).
+async function runDueAutomations(env) {
+  if (!env.DB || !env.RESEND_KEY) return { ran: 0 };
+  await ensureSchema(env);
+  let rows = [];
+  try {
+    const r = await env.DB.prepare("SELECT * FROM automations WHERE active = 1").all();
+    rows = r.results || [];
+  } catch {
+    return { ran: 0 };
+  }
+  let ran = 0;
+  for (const a of rows) {
+    try {
+      const key = occurrenceKeyFor(a);
+      if (!key || a.last_run_key === key) continue;
+      const claim = await env.DB.prepare(
+        "UPDATE automations SET last_run_key = ?, last_run_at = ? " +
+        "WHERE id = ? AND (last_run_key IS NULL OR last_run_key <> ?)"
+      ).bind(key, new Date().toISOString(), a.id, key).run();
+      if (!claim.meta || !claim.meta.changes) continue; // another tick claimed it
+      ran++;
+      const outcome = await runAutomation(env, a);
+      await recordRun(env, a, outcome);
+    } catch (err) {
+      await recordRun(env, a, { ok: false, sent: 0, failed: 0, error: String(err.message || err) });
+    }
+  }
+  return { ran };
+}
+
 // --- Pages: shared dashboard shell --------------------------------------
 // All pages render through renderShell(): sidebar navigation on desktop
 // that collapses into a sticky top bar with tab navigation below 860px,
@@ -2107,6 +2939,10 @@ const ICON_LOGOUT =
   'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>' +
   '<polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
+const ICON_AUTOMATION =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
 
 // Restores the saved theme before first paint, and flips it on any click of
 // #theme-toggle (the shell and the login page both carry that button).
@@ -2170,53 +3006,59 @@ const SHARED_CSS = `
   html[data-theme="dark"] { color-scheme: dark; }
 
   :root {
-    --bg: #ffffff;
-    --bg-soft: #fafafa;
-    --fg: #1a1a1a;
-    --muted: #6f6f74;
-    --border: #e7e7e7;
-    --border-strong: #c9c9c9;
+    --bg: #f6f7f9;
+    --bg-soft: #fbfbfc;
+    --fg: #14181f;
+    --muted: #646d7d;
+    --border: #e5e8ee;
+    --border-strong: #c8cdd8;
     --card: #ffffff;
-    --accent: #1a1a1a;
-    --accent-hover: #000000;
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: #eef1fe;
     --accent-fg: #ffffff;
     --ghost-bg: #ffffff;
-    --ghost-hover: #f2f2f2;
+    --ghost-hover: #f1f3f7;
     --input-bg: #ffffff;
-    --input-border: #c9c9c9;
-    --focus: #1a1a1a;
-    --hover: #f2f2f2;
-    --ok: #0a7d32;
-    --err: #c0392b;
-    --err-soft: rgba(192, 57, 43, 0.07);
-    --chart-bar: #1a1a1a;
-    --code-bg: #fafafa;
-    --code-border: #f0f0f0;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --input-border: #ccd2dd;
+    --focus: #4f46e5;
+    --ring: rgba(79, 70, 229, 0.22);
+    --hover: #f1f3f7;
+    --ok: #0e9268;
+    --ok-soft: #e6f5ef;
+    --err: #d92c20;
+    --err-soft: #fdeeed;
+    --chart-bar: var(--accent);
+    --code-bg: #f7f8fa;
+    --code-border: #e8eaef;
+    --shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 1px 3px rgba(16, 24, 40, 0.06);
   }
   html[data-theme="dark"] {
-    --bg: #101214;
-    --bg-soft: #15171b;
-    --fg: #e6e6e6;
-    --muted: #9b9ba3;
-    --border: #26292e;
-    --border-strong: #3d4147;
-    --card: #15171b;
-    --accent: #e8e8e8;
-    --accent-hover: #ffffff;
-    --accent-fg: #141518;
+    --bg: #0c0e12;
+    --bg-soft: #101319;
+    --fg: #e8eaf0;
+    --muted: #98a1b3;
+    --border: #242a35;
+    --border-strong: #3a4252;
+    --card: #12151b;
+    --accent: #818cf8;
+    --accent-hover: #9da7fb;
+    --accent-soft: rgba(129, 140, 248, 0.14);
+    --accent-fg: #0c0e12;
     --ghost-bg: transparent;
-    --ghost-hover: #1f2226;
-    --input-bg: #0f1113;
-    --input-border: #3d4147;
-    --focus: #e6e6e6;
-    --hover: #1f2226;
-    --ok: #3cb371;
-    --err: #e0655c;
-    --err-soft: rgba(224, 101, 92, 0.12);
-    --chart-bar: #d7d7d7;
-    --code-bg: #0f1113;
-    --code-border: #26292e;
+    --ghost-hover: #1a1f28;
+    --input-bg: #0e1117;
+    --input-border: #3a4252;
+    --focus: #818cf8;
+    --ring: rgba(129, 140, 248, 0.30);
+    --hover: #1a1f28;
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.12);
+    --err: #f0716a;
+    --err-soft: rgba(240, 113, 106, 0.12);
+    --chart-bar: var(--accent);
+    --code-bg: #0e1117;
+    --code-border: #242a35;
     --shadow: none;
   }
 
@@ -2225,19 +3067,24 @@ const SHARED_CSS = `
     background: var(--bg);
     color: var(--fg);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
     -webkit-font-smoothing: antialiased;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
   }
 
   .shell { display: flex; min-height: 100vh; }
 
   .sidebar {
     flex: none;
-    width: 232px;
+    width: 236px;
     background: var(--bg-soft);
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    padding: 18px 14px 16px;
+    padding: 20px 14px 18px;
     position: sticky;
     top: 0;
     height: 100vh;
@@ -2247,8 +3094,8 @@ const SHARED_CSS = `
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 2px 8px 16px;
-    font-size: 16px;
+    padding: 2px 8px 18px;
+    font-size: 15.5px;
     font-weight: 700;
     letter-spacing: -0.01em;
   }
@@ -2256,28 +3103,29 @@ const SHARED_CSS = `
     flex: none;
     width: 34px;
     height: 34px;
-    border: 1px solid var(--border-strong);
-    border-radius: 9px;
-    background: var(--card);
+    border-radius: 10px;
+    background: var(--accent-soft);
+    color: var(--accent);
     display: flex;
     align-items: center;
     justify-content: center;
   }
-  .nav { display: flex; flex-direction: column; gap: 4px; }
+  .nav { display: flex; flex-direction: column; gap: 3px; }
   .nav-link {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 9px 10px;
-    border-radius: 8px;
+    padding: 9px 12px;
+    border-radius: 10px;
     color: var(--fg);
     text-decoration: none;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 500;
+    transition: background 0.14s ease, color 0.14s ease;
   }
-  .nav-link svg { flex: none; opacity: 0.7; }
+  .nav-link svg { flex: none; opacity: 0.72; }
   .nav-link:hover { background: var(--hover); }
-  .nav-link.active { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+  .nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .nav-link.active svg { opacity: 1; }
 
   .side-bottom { margin-top: auto; padding-top: 14px; display: flex; flex-direction: column; gap: 10px; }
@@ -2285,17 +3133,18 @@ const SHARED_CSS = `
     display: flex;
     align-items: center;
     width: 100%;
-    padding: 9px 10px;
-    border: 1px solid var(--border-strong);
-    border-radius: 8px;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
     background: var(--ghost-bg);
     color: var(--fg);
     font: inherit;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 500;
     cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
   }
-  .theme-toggle:hover { background: var(--ghost-hover); }
+  .theme-toggle:hover { background: var(--ghost-hover); border-color: var(--border-strong); }
   .theme-toggle .when-light,
   .theme-toggle .when-dark { display: none; align-items: center; gap: 9px; }
   html:not([data-theme="dark"]) .theme-toggle .when-light { display: flex; }
@@ -2305,18 +3154,19 @@ const SHARED_CSS = `
     align-items: center;
     gap: 9px;
     width: 100%;
-    padding: 9px 10px;
-    border: 1px solid var(--border-strong);
-    border-radius: 8px;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
     background: var(--ghost-bg);
     color: var(--fg);
     font: inherit;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 500;
     text-decoration: none;
     cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
   }
-  .logout-btn:hover { background: var(--ghost-hover); }
+  .logout-btn:hover { background: var(--ghost-hover); border-color: var(--border-strong); }
   .side-foot { padding: 0 10px; font-size: 12px; color: var(--muted); line-height: 1.5; }
   .foot-domain {
     color: var(--fg);
@@ -2331,40 +3181,46 @@ const SHARED_CSS = `
   .content { max-width: 720px; margin: 0 auto; }
   .content.narrow { max-width: 620px; }
   .content.wide { max-width: 1020px; }
-  .page-head { margin: 0 0 20px; }
-  .page-head h1 { font-size: 21px; margin: 0 0 4px; letter-spacing: -0.01em; }
-  .page-head .sub { color: var(--muted); font-size: 14px; margin: 0; }
+  .page-head { margin: 0 0 22px; }
+  .page-head h1 { font-size: 21px; margin: 0 0 4px; letter-spacing: -0.02em; }
+  .page-head .sub { color: var(--muted); font-size: 13.5px; margin: 0; }
 
   .card {
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 24px;
+    border-radius: 14px;
+    padding: 22px;
     box-shadow: var(--shadow);
   }
-  .card h2 { font-size: 14px; margin: 0 0 12px; }
+  .card h2 { font-size: 13px; margin: 0 0 14px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
   .grid-2 { margin-top: 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 
   .btn {
     padding: 10px 16px;
     font: inherit;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 600;
     color: var(--accent-fg);
     background: var(--accent);
     border: 1px solid var(--accent);
-    border-radius: 8px;
+    border-radius: 10px;
     cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }
   .btn:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
-  .btn:disabled { opacity: 0.6; cursor: default; }
+  .btn:active:not(:disabled) { transform: translateY(0.5px); }
+  .btn:disabled { opacity: 0.55; cursor: default; }
   .btn.block { width: 100%; }
-  .btn.small { padding: 8px 14px; font-size: 13px; }
-  .btn.ghost { color: var(--fg); background: var(--ghost-bg); border-color: var(--border-strong); }
+  .btn.small { padding: 7px 13px; font-size: 12.5px; border-radius: 9px; }
+  .btn.ghost {
+    color: var(--fg);
+    background: var(--ghost-bg);
+    border-color: var(--border-strong);
+  }
   .btn.ghost:hover:not(:disabled) { background: var(--ghost-hover); border-color: var(--border-strong); }
   a.btn { display: inline-block; text-decoration: none; }
 
-  label { display: block; font-size: 13px; font-weight: 600; margin: 14px 0 6px; }
+  label { display: block; font-size: 12.5px; font-weight: 600; margin: 14px 0 6px; }
   input, textarea, select {
     width: 100%;
     padding: 10px 12px;
@@ -2373,10 +3229,15 @@ const SHARED_CSS = `
     color: var(--fg);
     background: var(--input-bg);
     border: 1px solid var(--input-border);
-    border-radius: 8px;
+    border-radius: 10px;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
   select { cursor: pointer; }
-  input:focus, textarea:focus, select:focus { outline: 2px solid var(--focus); outline-offset: -1px; border-color: var(--focus); }
+  input:focus, textarea:focus, select:focus {
+    outline: none;
+    border-color: var(--focus);
+    box-shadow: 0 0 0 3px var(--ring);
+  }
   input[type="checkbox"] { width: 16px; height: 16px; padding: 0; margin: 0; accent-color: var(--accent); }
   textarea { min-height: 150px; resize: vertical; }
 
@@ -2389,12 +3250,15 @@ const SHARED_CSS = `
     background: var(--err-soft);
     color: var(--err);
     padding: 10px 14px;
-    border-radius: 8px;
+    border-radius: 10px;
     font-size: 13px;
     margin: 0 0 16px;
   }
 
-  a:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
 
   @media (min-width: 861px) {
     .main { padding: 40px 40px 72px; }
@@ -2421,7 +3285,7 @@ const SHARED_CSS = `
       overflow: visible;
     }
     .brand { grid-area: brand; padding: 2px 0; font-size: 15px; }
-    .brand-icon { width: 30px; height: 30px; border-radius: 8px; }
+    .brand-icon { width: 30px; height: 30px; border-radius: 9px; }
     .side-bottom { grid-area: side; margin-top: 0; padding-top: 0; flex-direction: row; gap: 6px; align-items: center; }
     .side-foot { display: none; }
     .theme-toggle { width: auto; padding: 8px 12px; }
@@ -2444,7 +3308,6 @@ const SHARED_CSS = `
   }
 `;
 
-// o: { title, active, token, domains, showLogout, width, content, extraCss, script }
 function renderShell(o) {
   const token = o.token || "";
   const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
@@ -2459,6 +3322,7 @@ function renderShell(o) {
   const nav =
     navLink("/" + tokenParam, "compose", "Compose", ICON_COMPOSE) +
     navLink("/sent" + tokenParam, "sent", "Sent", ICON_SENT) +
+    navLink("/automation" + tokenParam, "automation", "Automation", ICON_AUTOMATION) +
     navLink("/usage" + tokenParam, "usage", "Usage", ICON_USAGE) +
     navLink("/domains" + tokenParam, "domains", "Domains", ICON_DOMAINS);
   const footDomains = (o.domains || [])
@@ -3115,6 +3979,557 @@ function renderDomainsPage(domains, token, showLogout) {
   });
 }
 
+// The /automation page (0.13.0): mailing lists on top, scheduled sends
+// below. The schedule form doubles as the edit form — Edit fills it from
+// AUTOS and switches it into update mode. All rows the server renders go
+// through escapeHtml; the client script builds nothing from raw HTML.
+function renderAutomationPage(domains, lists, members, autos, token, showLogout) {
+  const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
+  const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
+  const autosJson = JSON.stringify(autos).replace(/</g, "\\u003c");
+
+  // Mailing lists: one <details> per list with member management inside.
+  const listHtml = lists.length
+    ? lists
+        .map(function (l) {
+          const rows = members[l.id] || [];
+          const memberRows = rows.length
+            ? rows
+                .map(function (m) {
+                  return (
+                    '<div class="member-row">' +
+                    '<span class="member-email">' + escapeHtml(m.email) + "</span>" +
+                    '<span class="muted member-date">' + escapeHtml(String(m.created_at || "").slice(0, 10)) + "</span>" +
+                    '<button type="button" class="member-del" data-id="' + Number(m.id) + '">Remove</button>' +
+                    "</div>"
+                  );
+                })
+                .join("")
+            : '<p class="muted member-empty">No members yet — paste some addresses below.</p>';
+          const count = rows.length;
+          return (
+            '<details class="mlist" data-id="' + Number(l.id) + '">' +
+            "<summary>" +
+            '<span class="mlist-name">' + escapeHtml(l.name) + "</span>" +
+            '<span class="mlist-count">' + count + " member" + (count === 1 ? "" : "s") + "</span>" +
+            "</summary>" +
+            '<div class="mlist-body">' +
+            '<div class="mlist-actions">' +
+            '<a class="btn ghost small" href="/lists/' + Number(l.id) + '/export' + tokenParam + '">Export CSV</a>' +
+            '<button type="button" class="btn ghost small list-del" data-id="' + Number(l.id) + '">Delete list</button>' +
+            "</div>" +
+            '<div class="member-rows">' + memberRows + "</div>" +
+            '<label for="members-add-' + Number(l.id) + '">Add members</label>' +
+            '<textarea id="members-add-' + Number(l.id) + '" class="members-add" rows="3" ' +
+            'placeholder="name@example.com, other@example.com — commas, semicolons or newlines"></textarea>' +
+            '<div class="members-foot"><button type="button" class="btn small members-add-btn" data-id="' + Number(l.id) + '">Add members</button>' +
+            '<span class="muted members-result"></span></div>' +
+            "</div></details>"
+          );
+        })
+        .join("")
+    : '<p class="muted">No lists yet — create the first one above.</p>';
+
+  // The schedule form's recipient picker: every list, plus a custom option.
+  const targetOptions = lists
+    .map(function (l) {
+      const n = (members[l.id] || []).length;
+      return '<option value="list:' + Number(l.id) + '">' + escapeHtml(l.name) + " (" + n + ")</option>";
+    })
+    .join("");
+
+  const domainOptions = domains
+    .map(function (d, i) {
+      return '<option value="' + escapeHtml(d) + '"' + (i === 0 ? " selected" : "") + ">" + escapeHtml(d) + "</option>";
+    })
+    .join("");
+  const fromControl = domains.length > 1
+    ? '<input id="auto-from-name" type="text" placeholder="Name (optional)">' +
+      '<input id="auto-from-local" type="text" value="noreply">' +
+      '<select id="auto-from-domain" aria-label="Sending domain">' + domainOptions + "</select>"
+    : '<input id="auto-from-name" type="text" placeholder="Name (optional)">' +
+      '<input id="auto-from-local" type="text" value="noreply">';
+
+  const dowOptions = DOW_NAMES.map(function (d, i) {
+    return '<option value="' + i + '">' + d + "</option>";
+  }).join("");
+  const tzOptions = TZ_CHOICES.map(function (z) {
+    return '<option value="' + escapeHtml(z) + '"' + (z === "UTC" ? " selected" : "") + ">" + escapeHtml(z) + "</option>";
+  }).join("");
+
+  // Scheduled sends: one row each with status, schedule, next run and
+  // last-run outcome, plus the row actions.
+  const autoHtml = autos.length
+    ? autos
+        .map(function (a) {
+          const active = !!a.active;
+          let lastLine;
+          if (a.last_status === "ok") {
+            lastLine = "Last run: sent " + a.last_sent + ", failed " + a.last_failed;
+          } else if (a.last_status === "error") {
+            lastLine = a.last_error ? "Last error: " + a.last_error : "Last run failed.";
+          } else {
+            lastLine = "Never run yet.";
+          }
+          return (
+            '<div class="auto-row" data-id="' + Number(a.id) + '">' +
+            '<div class="auto-main">' +
+            '<div class="auto-title"><strong>' + escapeHtml(a.name) + "</strong>" +
+            '<span class="auto-pill ' + (active ? "on" : "off") + '">' + (active ? "Active" : "Paused") + "</span>" +
+            (a.content_type === "html" ? '<span class="auto-pill html">HTML</span>' : "") +
+            "</div>" +
+            '<div class="auto-meta muted">' + escapeHtml(a.sched) + " &middot; to " + escapeHtml(a.target) + "</div>" +
+            '<div class="auto-meta muted">' +
+            (a.next ? "Next run: " + escapeHtml(a.next) + " &middot; " : "") +
+            escapeHtml(lastLine) + "</div>" +
+            "</div>" +
+            '<div class="auto-actions">' +
+            '<button type="button" class="btn ghost small auto-run">Run now</button>' +
+            '<button type="button" class="btn ghost small auto-toggle" data-active="' + (active ? "1" : "0") + '">' + (active ? "Pause" : "Resume") + "</button>" +
+            '<button type="button" class="btn ghost small auto-edit">Edit</button>' +
+            '<button type="button" class="btn ghost small auto-del">Delete</button>' +
+            "</div></div>"
+          );
+        })
+        .join("")
+    : '<p class="muted">No scheduled sends yet — set one up above.</p>';
+
+  const content =
+    '<div class="page-head"><h1>Automation</h1>' +
+    '<p class="sub">Mailing lists and scheduled sends. Schedules follow their own timezone and are checked every minute.</p></div>' +
+    '<div class="card">' +
+    "<h2>Mailing lists</h2>" +
+    '<form id="list-form"><div class="add-row">' +
+    '<input id="list-name" type="text" placeholder="New list name, e.g. Weekly digest" autocomplete="off">' +
+    '<button id="list-add-btn" type="submit" class="btn">Create list</button>' +
+    "</div></form>" +
+    '<div class="status" id="list-status"></div>' +
+    '<div class="mlist-wrap">' + listHtml + "</div>" +
+    "</div>" +
+    '<div class="card sends-card">' +
+    "<h2>Scheduled sends</h2>" +
+    (domains.length === 0
+      ? '<div class="warn">A sending domain is needed before anything can go out — <a href="/domains' + tokenParam + '">add one on the Domains page</a>.</div>'
+      : "") +
+    (domains.length > 0
+      ? '<form id="auto-form">' +
+        '<label for="auto-name">Name</label>' +
+        '<input id="auto-name" type="text" placeholder="Weekly digest" required>' +
+        '<label for="auto-target">Recipients</label>' +
+        '<select id="auto-target">' +
+        (targetOptions || "") +
+        '<option value="__custom__">Custom addresses…</option>' +
+        "</select>" +
+        '<textarea id="auto-custom" rows="2" hidden placeholder="name@example.com, other@example.com (max 50)"></textarea>' +
+        '<label for="auto-subject">Subject</label>' +
+        '<input id="auto-subject" type="text" required>' +
+        '<label for="auto-body">Message</label>' +
+        '<div class="ctype-row"><select id="auto-ctype" aria-label="Message type">' +
+        '<option value="text">Plain text</option><option value="html">HTML</option></select></div>' +
+        '<textarea id="auto-body" required></textarea>' +
+        '<label>From</label>' +
+        '<div class="from-row">' + fromControl + "</div>" +
+        '<label for="auto-reply-to">Reply-To</label>' +
+        '<input id="auto-reply-to" type="email" placeholder="Optional">' +
+        '<label>Schedule</label>' +
+        '<div class="sched-row">' +
+        '<select id="auto-freq" aria-label="Frequency">' +
+        '<option value="weekly">Weekly</option><option value="daily">Daily</option><option value="monthly">Monthly</option></select>' +
+        '<select id="auto-weekday" aria-label="Weekday">' + dowOptions + "</select>" +
+        '<input id="auto-monthday" type="number" min="1" max="28" value="1" aria-label="Day of month" hidden>' +
+        '<input id="auto-time" type="time" value="09:00" aria-label="Time of day">' +
+        '<select id="auto-tz" aria-label="Timezone">' + tzOptions + "</select>" +
+        "</div>" +
+        '<label class="checkrow"><input type="checkbox" id="auto-active" checked> Active</label>' +
+        '<div class="auto-form-foot">' +
+        '<button id="auto-submit" type="submit" class="btn">Create schedule</button>' +
+        '<button type="button" id="auto-cancel" class="btn ghost small" hidden>Cancel edit</button>' +
+        "</div>" +
+        "</form>" +
+        '<div class="status" id="auto-status"></div>'
+      : "") +
+    '<div class="auto-list">' + autoHtml + "</div>" +
+    "</div>";
+
+  const extraCss = `
+  .add-row { display: flex; gap: 8px; }
+  .add-row input { flex: 1; min-width: 0; }
+  .add-row .btn { flex: none; }
+  .mlist-wrap { margin-top: 4px; }
+  .mlist { border-bottom: 1px solid var(--border); padding: 6px 0; }
+  .mlist:last-child { border-bottom: none; }
+  .mlist summary {
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 2px;
+    border-radius: 8px;
+  }
+  .mlist summary::-webkit-details-marker { display: none; }
+  .mlist summary:hover { color: var(--accent); }
+  .mlist-name { font-weight: 600; font-size: 14px; }
+  .mlist-count {
+    flex: none;
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+  }
+  .mlist-body { padding: 6px 2px 10px; }
+  .mlist-actions { display: flex; gap: 8px; margin-bottom: 10px; }
+  .member-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 2px;
+    border-bottom: 1px dashed var(--border);
+    font-size: 13.5px;
+  }
+  .member-row:last-child { border-bottom: none; }
+  .member-email { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .member-date { flex: none; font-size: 12px; }
+  .member-row button, .list-del, .auto-del {
+    border: none;
+    background: none;
+    color: var(--err);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+  .member-row button:hover, .list-del:hover, .auto-del:hover { text-decoration: underline; }
+  .members-add { min-height: 64px; font-size: 13.5px; }
+  .members-foot { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .ctype-row { display: flex; margin-bottom: 8px; }
+  .ctype-row select { width: auto; padding: 6px 10px; font-size: 13px; }
+  .from-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .from-row input { flex: 1 1 130px; min-width: 0; }
+  .from-row select { flex: 0 1 auto; max-width: 100%; }
+  .sched-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .sched-row select, .sched-row input { width: auto; flex: 1 1 110px; min-width: 0; }
+  #auto-weekday { flex: 1.4 1 150px; }
+  #auto-tz { flex: 1.6 1 180px; }
+  .checkrow { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin: 16px 0 0; cursor: pointer; }
+  .auto-form-foot { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
+  .sends-card { margin-top: 16px; }
+  .auto-list { margin-top: 6px; }
+  .auto-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 14px;
+    padding: 14px 2px;
+    border-bottom: 1px solid var(--border);
+  }
+  .auto-row:last-child { border-bottom: none; }
+  .auto-main { min-width: 0; }
+  .auto-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14.5px; }
+  .auto-meta { margin: 3px 0 0; font-size: 12.5px; }
+  .auto-pill {
+    flex: none;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+    letter-spacing: 0.02em;
+  }
+  .auto-pill.on { color: var(--ok); background: var(--ok-soft); }
+  .auto-pill.off { color: var(--muted); background: var(--hover); }
+  .auto-pill.html { color: var(--accent); background: var(--accent-soft); }
+  .auto-actions { display: flex; gap: 7px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+  @media (max-width: 720px) {
+    .auto-row { flex-direction: column; }
+    .auto-actions { justify-content: flex-start; }
+  }
+`;
+
+  const script = `<script>
+(function () {
+  var TOKEN = ${tokenJson};
+  var AUTOS = ${autosJson};
+  var DOW = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+  var form = document.getElementById("auto-form");
+  var listForm = document.getElementById("list-form");
+  var listStatus = document.getElementById("list-status");
+  var autoStatus = document.getElementById("auto-status");
+  var editingId = null;
+
+  function setStatus(box, msg, cls) {
+    box.textContent = msg;
+    box.className = "status" + (cls ? " " + cls : "");
+  }
+
+  function post(path, payload, btn, onDone, onFail) {
+    if (btn) btn.disabled = true;
+    fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Auth-Token": TOKEN },
+      body: JSON.stringify(payload || {})
+    })
+      .then(function (res) { return res.json(); })
+      .then(function (data) {
+        if (btn) btn.disabled = false;
+        if (data.success) { if (onDone) onDone(data); return; }
+        if (onFail) onFail(data);
+        else setStatus(autoStatus, "Error: " + (data.error || "Unknown error"), "error");
+      })
+      .catch(function (err) {
+        if (btn) btn.disabled = false;
+        setStatus(autoStatus, "Error: " + err.message, "error");
+      });
+  }
+
+  // --- Mailing lists ---
+  if (listForm) {
+    listForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var input = document.getElementById("list-name");
+      var name = (input.value || "").trim();
+      if (!name) return;
+      post("/lists/add", { name: name }, document.getElementById("list-add-btn"),
+        function () { location.reload(); },
+        function (data) { setStatus(listStatus, "Error: " + (data.error || "Unknown error"), "error"); });
+    });
+  }
+
+  document.addEventListener("click", function (e) {
+    var el = e.target;
+    if (!el || el.nodeType !== 1) return;
+
+    if (el.classList.contains("list-del")) {
+      e.preventDefault();
+      if (!confirm("Delete this list and its members?")) return;
+      post("/lists/remove", { id: Number(el.getAttribute("data-id")) }, el,
+        function () { location.reload(); },
+        function (data) { setStatus(listStatus, "Error: " + (data.error || "Unknown error"), "error"); });
+      return;
+    }
+
+    if (el.classList.contains("member-del")) {
+      e.preventDefault();
+      post("/lists/members/remove", { id: Number(el.getAttribute("data-id")) }, el,
+        function () { location.reload(); },
+        function (data) { setStatus(listStatus, "Error: " + (data.error || "Unknown error"), "error"); });
+      return;
+    }
+
+    if (el.classList.contains("members-add-btn")) {
+      e.preventDefault();
+      var details = el.closest(".mlist");
+      var ta = details ? details.querySelector(".members-add") : null;
+      var result = details ? details.querySelector(".members-result") : null;
+      var emails = ta ? ta.value : "";
+      if (!emails.trim()) { if (result) result.textContent = "Paste at least one address first."; return; }
+      post("/lists/members/add", { list_id: Number(el.getAttribute("data-id")), emails: emails }, el,
+        function (data) {
+          var note = "Added " + data.added;
+          if (data.duplicates) note += ", " + data.duplicates + " duplicate" + (data.duplicates === 1 ? "" : "s") + " skipped";
+          if (data.invalid && data.invalid.length) note += " — invalid: " + data.invalid.join(", ");
+          location.reload();
+        },
+        function (data) { if (result) result.textContent = data.error || "Could not add."; });
+      return;
+    }
+
+    // --- Scheduled send row actions ---
+    if (el.classList.contains("auto-run")) {
+      e.preventDefault();
+      var row = el.closest(".auto-row");
+      var id = Number(row.getAttribute("data-id"));
+      el.disabled = true;
+      el.textContent = "Sending…";
+      post("/automation/run", { id: id }, el, function (data) {
+        el.disabled = false;
+        el.textContent = "Run now";
+        if (data.sent || data.failed) {
+          var msg = "Run finished: sent " + data.sent + ", failed " + data.failed + ".";
+          if (data.error) msg += " (" + data.error + ")";
+          setStatus(autoStatus, msg, data.failed ? "error" : "success");
+        } else {
+          setStatus(autoStatus, "Nothing was sent: " + (data.error || "no recipients."), "error");
+        }
+      }, function () {
+        el.disabled = false;
+        el.textContent = "Run now";
+      });
+      return;
+    }
+
+    if (el.classList.contains("auto-toggle")) {
+      e.preventDefault();
+      var trow = el.closest(".auto-row");
+      var tid = Number(trow.getAttribute("data-id"));
+      var nowActive = el.getAttribute("data-active") === "1";
+      post("/automation/update", { id: tid, active: nowActive ? 0 : 1 }, el,
+        function () { location.reload(); },
+        function (data) { setStatus(autoStatus, "Error: " + (data.error || "Unknown error"), "error"); });
+      return;
+    }
+
+    if (el.classList.contains("auto-edit")) {
+      e.preventDefault();
+      var erow = el.closest(".auto-row");
+      var eid = Number(erow.getAttribute("data-id"));
+      for (var i = 0; i < AUTOS.length; i++) {
+        if (Number(AUTOS[i].id) === eid) { fillForm(AUTOS[i]); break; }
+      }
+      return;
+    }
+
+    if (el.classList.contains("auto-del")) {
+      e.preventDefault();
+      var drow = el.closest(".auto-row");
+      var did = Number(drow.getAttribute("data-id"));
+      if (!confirm("Delete this scheduled send?")) return;
+      post("/automation/remove", { id: did }, el,
+        function () { location.reload(); },
+        function (data) { setStatus(autoStatus, "Error: " + (data.error || "Unknown error"), "error"); });
+      return;
+    }
+  });
+
+  // --- Schedule form ---
+  var targetSel = document.getElementById("auto-target");
+  var customBox = document.getElementById("auto-custom");
+  var freqSel = document.getElementById("auto-freq");
+  var weekdaySel = document.getElementById("auto-weekday");
+  var monthdayBox = document.getElementById("auto-monthday");
+  var submitBtn = document.getElementById("auto-submit");
+  var cancelBtn = document.getElementById("auto-cancel");
+
+  function syncTarget() {
+    var custom = !targetSel || targetSel.value === "__custom__";
+    if (customBox) customBox.hidden = !custom;
+  }
+  function syncFreq() {
+    if (!freqSel) return;
+    if (weekdaySel) weekdaySel.hidden = freqSel.value !== "weekly";
+    if (monthdayBox) monthdayBox.hidden = freqSel.value !== "monthly";
+  }
+  if (targetSel) targetSel.addEventListener("change", syncTarget);
+  if (freqSel) freqSel.addEventListener("change", syncFreq);
+  syncTarget();
+  syncFreq();
+
+  // Preselect the browser's own timezone when it is a known IANA zone
+  // (added to the dropdown on the fly if it is not one of the choices).
+  var tzSel = document.getElementById("auto-tz");
+  try {
+    var local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (local && tzSel) {
+      var has = false;
+      for (var i = 0; i < tzSel.options.length; i++) {
+        if (tzSel.options[i].value === local) { has = true; break; }
+      }
+      if (!has) {
+        var opt = document.createElement("option");
+        opt.value = local;
+        opt.textContent = local;
+        tzSel.insertBefore(opt, tzSel.options[1] || null);
+      }
+    }
+  } catch (e) {}
+
+  function fillForm(a) {
+    editingId = a.id;
+    document.getElementById("auto-name").value = a.name || "";
+    if (a.list_id) {
+      targetSel.value = "list:" + a.list_id;
+    } else {
+      targetSel.value = "__custom__";
+      customBox.value = a.to_addresses || "";
+    }
+    syncTarget();
+    document.getElementById("auto-subject").value = a.subject || "";
+    document.getElementById("auto-ctype").value = a.content_type === "html" ? "html" : "text";
+    document.getElementById("auto-body").value = a.body || "";
+    document.getElementById("auto-from-name").value = a.from_name || "";
+    document.getElementById("auto-from-local").value = a.from_local || "noreply";
+    var domSel = document.getElementById("auto-from-domain");
+    if (domSel && a.from_domain) domSel.value = a.from_domain;
+    document.getElementById("auto-reply-to").value = a.reply_to || "";
+    freqSel.value = a.freq || "weekly";
+    if (a.weekday !== null && a.weekday !== undefined) weekdaySel.value = String(a.weekday);
+    if (a.monthday !== null && a.monthday !== undefined) monthdayBox.value = String(a.monthday);
+    document.getElementById("auto-time").value = a.time || "09:00";
+    tzSel.value = a.tz || "UTC";
+    document.getElementById("auto-active").checked = !!a.active;
+    submitBtn.textContent = "Save changes";
+    cancelBtn.hidden = false;
+    setStatus(autoStatus, "Editing " + (a.name || "schedule") + " — the form above holds its values.", "");
+    form.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function resetForm() {
+    editingId = null;
+    form.reset();
+    submitBtn.textContent = "Create schedule";
+    cancelBtn.hidden = true;
+    syncTarget();
+    syncFreq();
+  }
+  if (cancelBtn) cancelBtn.addEventListener("click", function () { resetForm(); setStatus(autoStatus, "", ""); });
+
+  if (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var payload = {
+        name: document.getElementById("auto-name").value,
+        subject: document.getElementById("auto-subject").value,
+        body: document.getElementById("auto-body").value,
+        content_type: document.getElementById("auto-ctype").value,
+        from_name: document.getElementById("auto-from-name").value,
+        from_local: document.getElementById("auto-from-local").value,
+        reply_to: document.getElementById("auto-reply-to").value,
+        freq: freqSel.value,
+        weekday: Number(weekdaySel.value),
+        monthday: Number(monthdayBox.value),
+        time: document.getElementById("auto-time").value,
+        tz: tzSel.value,
+        active: document.getElementById("auto-active").checked ? 1 : 0,
+      };
+      if (targetSel.value === "__custom__") {
+        payload.list_id = null;
+        payload.to_addresses = customBox.value;
+      } else {
+        payload.list_id = Number(String(targetSel.value).slice(4));
+        payload.to_addresses = "";
+      }
+      var domSel2 = document.getElementById("auto-from-domain");
+      if (domSel2) payload.from_domain = domSel2.value;
+      if (editingId !== null) payload.id = editingId;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Saving…";
+      post(editingId === null ? "/automation/add" : "/automation/update", payload, submitBtn,
+        function () { location.reload(); },
+        function (data) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = editingId === null ? "Create schedule" : "Save changes";
+          setStatus(autoStatus, "Error: " + (data.error || "Unknown error"), "error");
+        });
+    });
+  }
+})();
+</script>`;
+
+  return renderShell({
+    title: "Automation — Outbox",
+    active: "automation",
+    token: token,
+    domains: domains,
+    showLogout: showLogout,
+    width: "wide",
+    content: content,
+    extraCss: extraCss,
+    script: script,
+  });
+}
+
 // The /sent page: import and export sit together in the page head, the
 // search form sits at the top of the card, then the message list. Plain
 // HTML only — no inline script runs on this page.
@@ -3163,6 +4578,7 @@ function renderSentPage(rows, token, domains, showLogout, view) {
             "<strong>" + escapeHtml(r.subject || "") + "</strong>" +
             '<span class="meta">to ' + escapeHtml(r.to_addresses || "") +
             (isHtml ? " &middot; HTML" : "") +
+            (r.source === "automation" ? " &middot; Scheduled" : "") +
             (attCount ? " &middot; " + attCount + " attachment" + (attCount === 1 ? "" : "s") : "") +
             " &middot; " + escapeHtml(r.created_at || "") + " UTC</span>" +
             "</summary>" +
@@ -3487,14 +4903,16 @@ function renderUsagePage(stats, token, domains, showLogout, storage) {
 
   .pill {
     display: inline-block;
-    padding: 4px 10px;
-    border: 1px solid var(--border-strong);
+    padding: 4px 12px;
     border-radius: 999px;
     font-size: 12.5px;
+    font-weight: 600;
     margin: 0 6px 6px 0;
+    background: var(--hover);
+    color: var(--fg);
   }
-  .pill.ok { border-color: var(--ok); color: var(--ok); }
-  .pill.fail { border-color: var(--err); color: var(--err); }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.fail { background: var(--err-soft); color: var(--err); }
 
   ol.top { margin: 0; padding: 0; list-style: none; counter-reset: rec; }
   ol.top li {
