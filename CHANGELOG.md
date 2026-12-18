@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.12.1
+
+*Numbering note: this maintenance release continues the 0.12.x fix line on
+top of the 0.13.0 automation build and carries everything from it — the
+Automation tab, mailing lists and calendar schedules below are that work,
+changed only where this entry says so.*
+
+### Added
+- **Custom intervals for scheduled sends.** A fourth frequency — *Custom
+  interval* — sits beside Daily / Weekly / Monthly: every N minutes,
+  hours or days, from 1 minute to 30 days. The form swaps the
+  weekday/time/timezone fields for a length + unit pair when it is
+  picked, and the task list below reports the schedule like any other —
+  "Every 6 hours (custom interval)" — with a next-run line and the same
+  **Run now / Pause / Edit / Delete** controls. Interval schedules are
+  timezone-agnostic by design: the cadence is anchored to the minute the
+  schedule is saved, the first send goes out one full interval later
+  ("every 6 hours" saved at 14:23 fires at 20:23, 02:23, …), and the
+  next-run line shows the exact moment in UTC. Editing the interval — or
+  switching a schedule into or out of interval mode — re-anchors that
+  clock and pre-claims the new slot zero, so saving never fires an
+  immediate send; editing anything else leaves the cadence untouched.
+  The database learns two new `automations` columns (`interval_minutes`,
+  `interval_anchor`) through the same idempotent bootstrap/migration
+  pattern as everywhere else.
+- The schedule engine gained the matching slot rule: interval schedules
+  fire on the first tick of each new slot (anchor + k × interval), the
+  slot key (`i<slot>@<anchor>`) is claimed before sending exactly like a
+  calendar occurrence — so overlapping ticks or a second trigger can
+  never double-send — and missed slots are skipped rather than queued,
+  the same policy daily schedules have always had. Run now still sends a
+  manual copy without touching the slots.
+
+### Fixed
+- **The login page's Show/Hide password toggle (and the submit guard)
+  never activated.** The shared script wired both by element id while
+  still running in `<head>` — before the login form existed in the DOM —
+  so every lookup came back null and clicking "Show" did nothing, no
+  matter how correct the password. Both are now wired by event
+  delegation (click and submit bubble to the document), so they work no
+  matter when the script runs; the guard also re-arms the button after
+  four seconds if the request dies without ever navigating away.
+- **A correct password could still fail to log you in over plain HTTP**
+  (`wrangler dev`, http previews): the session cookie was always marked
+  `Secure`, and browsers refuse to store a Secure cookie on a non-https
+  origin — so the login POST succeeded, redirected, and the very next
+  request bounced straight back to the login form. The cookie now
+  carries `Secure` only when the Worker is actually serving https
+  (production deployments always are), so local development keeps you
+  logged in while production behavior is unchanged.
+- **Editing a Daily or Monthly schedule showed the wrong form fields:**
+  the fill-form routine never re-ran the field visibility logic (it only
+  ran on manual change events), so a Monthly schedule opened for editing
+  kept the Weekly weekday picker visible. The saved values were always
+  correct — the visibility just never caught up. It re-syncs now, and
+  the same pass drives the new interval fields.
+- Paused schedules no longer advertise a "Next run" they will not keep;
+  the next-run line appears only on active schedules.
+
+### Changed
+- **Pages load faster.** `/usage` now renders as soon as Resend answers:
+  the D1 reconciliation (back-filling sends, refreshing delivery
+  statuses) moved off the critical path into `ctx.waitUntil` background
+  work, so a first visit no longer waits on a chain of database writes.
+  The storage meter's three data reads collapsed into a single D1 batch
+  (five round trips → three: one batched read plus the two best-effort
+  PRAGMAs), the two PRAGMAs run concurrently, and the D1 fallback stats
+  run their remaining reads concurrently instead of one after another.
+
 ## 0.13.0
 
 ### Added
