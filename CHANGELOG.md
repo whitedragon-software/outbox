@@ -1,11 +1,6 @@
 # Changelog
 
-## 0.12.1
-
-*Numbering note: this maintenance release continues the 0.12.x fix line on
-top of the 0.13.0 automation build and carries everything from it — the
-Automation tab, mailing lists and calendar schedules below are that work,
-changed only where this entry says so.*
+## 0.13.1
 
 ### Added
 - **Custom intervals for scheduled sends.** A fourth frequency — *Custom
