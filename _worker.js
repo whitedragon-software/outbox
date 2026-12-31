@@ -129,16 +129,16 @@ function zipWrap(name, bytes) {
 
 // Attachment summary per archived message, computed inside the /sent query:
 // the count for the list line, and id<US>filename<US>size<US>orig_filename
-// quadruples (US = char(31), a separator that cannot appear in real
-// filenames) for the expanded view. GROUP_CONCAT needs the separator
-// spelled out — with the default it would join multiple attachments with
-// commas and the groups would fall apart. orig_filename is set when the
+// quadruples (US = chr(31) on the Postgres side, a separator that cannot
+// appear in real filenames) for the expanded view. string_agg needs the
+// separator spelled out — the default would join multiple attachments
+// with commas and the groups would fall apart. orig_filename is set when the
 // file was wrapped in a zip (blocked type) and names the file inside.
 const US = String.fromCharCode(31);
 const ATTACHMENT_SUBSELECTS =
-  "(SELECT COUNT(*) FROM attachments a WHERE a.email_id = emails.id) AS attachment_count, " +
-  "(SELECT COALESCE(GROUP_CONCAT(a.id || char(31) || a.filename || char(31) || a.size || " +
-  "char(31) || COALESCE(a.orig_filename, ''), char(31)), '') " +
+  "(SELECT COUNT(*)::int FROM attachments a WHERE a.email_id = emails.id) AS attachment_count, " +
+  "(SELECT COALESCE(string_agg(a.id::text || chr(31) || a.filename || chr(31) || a.size::text || " +
+  "chr(31) || COALESCE(a.orig_filename, ''), chr(31)), '') " +
   "FROM attachments a WHERE a.email_id = emails.id) AS attachment_files ";
 
 // PASSWORD login sessions: 30-day signed cookies.
@@ -171,6 +171,182 @@ const TZ_CHOICES = [
 ];
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+// --- Database (0.14.0): Neon Postgres ------------------------------------
+// The archive lives in Postgres on Neon. NEON_KEY — the Postgres
+// connection string shown in the Neon dashboard — is set as a secret
+// exactly like RESEND_KEY, and queries travel over https using the same
+// wire protocol the official serverless driver uses: a POST to the
+// account's SQL endpoint (the connection host's first label swapped for
+// "api.") with the connection string in a header. Single queries go out
+// as {query, params}; arrays run as one transaction in one round trip.
+// No extra packages, no build step, no D1 binding.
+const NEON_TIMEZONE = "UTC";
+
+function toPgPlaceholders(sql) {
+  // SQLite-style "?" become Postgres "$n". Anything inside a single-quoted
+  // literal is left alone, so `ESCAPE '\\'` and friends survive intact.
+  let out = "";
+  let inStr = false;
+  let n = 0;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (inStr) {
+      out += ch;
+      if (ch === "'") {
+        if (sql[i + 1] === "'") { out += "'"; i++; }
+        else inStr = false;
+      }
+      continue;
+    }
+    if (ch === "'") { inStr = true; out += ch; continue; }
+    if (ch === "?") { n += 1; out += "$" + n; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+// Turns one wire-format result ({fields, rows: [[...]], rowCount}) into the
+// {results, meta} shape the rest of the app already speaks. Values arrive
+// as raw Postgres text (Neon-Raw-Text-Output), so the light type handling
+// node-postgres would do happens here: ints and floats become numbers,
+// booleans become true/false, and timestamps stay as
+// "YYYY-MM-DD HH:MM:SS" text — created_at compares and slices exactly like
+// it always has. int8 (COUNT/SUM aggregations) stays a string; the few
+// places that do arithmetic convert explicitly with Number().
+function processNeonResult(raw) {
+  const fields = (raw && raw.fields) || [];
+  const names = fields.map(function (f) { return f.name; });
+  const oids = fields.map(function (f) { return f.dataTypeID; });
+  const rows = (raw && raw.rows) || [];
+  function cast(oid, v) {
+    if (v === null || v === undefined) return null;
+    if (oid === 16) return v === "t" || v === true;
+    if (oid === 21 || oid === 23) return parseInt(v, 10);
+    if (oid === 700 || oid === 701) return parseFloat(v);
+    if (oid === 1114 || oid === 1184) return String(v).replace("T", " ").slice(0, 19);
+    return typeof v === "string" ? v : String(v);
+  }
+  const results = rows.map(function (r) {
+    const o = {};
+    for (let i = 0; i < names.length; i++) o[names[i]] = cast(oids[i], r[i]);
+    return o;
+  });
+  return {
+    results: results,
+    meta: {
+      changes: (raw && raw.rowCount) || 0,
+      last_row_id: null,
+    },
+  };
+}
+
+function neonDb(connStr) {
+  let endpoint = null;
+  try {
+    const u = new URL(connStr);
+    // Same endpoint rule as the official driver: swap the first label of
+    // the host for "api." (ep-x.us-east-2.aws.neon.tech →
+    // api.us-east-2.aws.neon.tech). Plain IPs and dot-less hosts — local
+    // test bridges — keep their host, port included.
+    const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(u.hostname);
+    const host = isIp || u.hostname.indexOf(".") === -1
+      ? u.hostname
+      : u.hostname.replace(/^[^.]+\./, "api.");
+    endpoint = "https://" + host + (u.port ? ":" + u.port : "") + "/sql";
+  } catch {
+    endpoint = null;
+  }
+
+  async function postSQL(payload) {
+    if (!endpoint) {
+      throw new Error("NEON_KEY is not a valid Postgres connection string.");
+    }
+    let res;
+    try {
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Neon-Connection-String": connStr,
+          "Neon-Array-Mode": "true",
+          "Neon-Raw-Text-Output": "true",
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      throw new Error("Could not reach the Neon SQL endpoint: " + err.message);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(
+        (data && (data.message || data.error)) ||
+          "The Neon SQL endpoint returned HTTP " + res.status + "."
+      );
+    }
+    return data;
+  }
+
+  function makeStmt(sql, args) {
+    const pgSql = toPgPlaceholders(sql);
+    return {
+      _sql: sql,
+      _args: args,
+      async all() {
+        const raw = await postSQL({ query: pgSql, params: args });
+        return processNeonResult(raw);
+      },
+      async first() {
+        const r = await this.all();
+        return r.results.length ? r.results[0] : null;
+      },
+      async run() {
+        // Postgres exposes the new row through RETURNING; D1 reported the
+        // generated id as meta.last_row_id, so the shim keeps that
+        // contract. RETURNING * (not RETURNING id) keeps this working for
+        // tables without an id column, like settings.
+        const q = /^\s*INSERT\b/i.test(pgSql) && !/\bRETURNING\b/i.test(pgSql)
+          ? pgSql + " RETURNING *"
+          : pgSql;
+        const raw = await postSQL({ query: q, params: args });
+        const out = processNeonResult(raw);
+        const first = out.results.length ? out.results[0] : null;
+        const lastRowId =
+          first && first.id !== undefined && first.id !== null ? Number(first.id) : null;
+        return { meta: { changes: out.meta.changes, last_row_id: lastRowId } };
+      },
+    };
+  }
+
+  return {
+    kind: "neon",
+    prepare(sql) {
+      const base = makeStmt(sql, []);
+      const stmt = { all: base.all, first: base.first, run: base.run, _sql: sql, _args: [] };
+      stmt.bind = function (...args) { return makeStmt(sql, args); };
+      return stmt;
+    },
+    // One round trip; the endpoint runs the whole array as a transaction.
+    // No RETURNING injection here — no batch caller reads a generated id.
+    async batch(stmts) {
+      const queries = stmts.map(function (s) {
+        return { query: toPgPlaceholders(s._sql), params: s._args };
+      });
+      const raw = await postSQL({ queries: queries });
+      const items = (raw && raw.results) || [];
+      return stmts.map(function (s, i) {
+        return processNeonResult(items[i] || {});
+      });
+    },
+  };
+}
+
+// Hooks the adapter up wherever a database is expected. With no NEON_KEY
+// the app behaves exactly like it did without a D1 binding — every page
+// explains what is missing instead of dead-ending.
+function ensureDb(env) {
+  if (env.NEON_KEY && !env.DB) env.DB = neonDb(env.NEON_KEY);
+}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -277,6 +453,15 @@ async function sessionHmacHex(env, message) {
   }).join("");
 }
 
+// Inverse of bytesToBase64: attachment bytes ride through the JSON wire
+// protocol as base64 text and come back out as exact original bytes.
+function base64ToBytes(b64) {
+  const bin = atob(String(b64 || ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 function hexToBytes(hex) {
   // Two hex characters per byte — the signature is 64 chars for 32 bytes.
   // (An earlier build slid a 16-char window and kept its last two chars,
@@ -347,169 +532,125 @@ function safeNext(raw) {
   return s;
 }
 
-// --- Auto schema creation + migration -----------------------------------
+// --- Auto schema creation + migration ------------------------------------
 let schemaReady = false;
+
+// Postgres DDL. Everything is idempotent: CREATE ... IF NOT EXISTS never
+// errors on an existing table, and the column migrations run inside
+// DO-blocks that swallow the "duplicate column" case — so the whole set
+// travels as ONE batched transaction (a single round trip) on every
+// fresh isolate. ids are SERIAL (int4), which Postgres JSON-encodes as
+// numbers; created_at stays TEXT in the same "YYYY-MM-DD HH:MM:SS"
+// format the archive has always used, so slicing and text comparisons
+// keep working.
+const PG_NOW_TEXT =
+  "to_char(now() AT TIME ZONE '" + NEON_TIMEZONE + "', 'YYYY-MM-DD HH24:MI:SS')";
+
+const PG_SCHEMA_STATEMENTS = [
+  "CREATE TABLE IF NOT EXISTS emails (" +
+    "id SERIAL PRIMARY KEY, " +
+    "resend_id TEXT, " +
+    "from_address TEXT NOT NULL, " +
+    "to_addresses TEXT NOT NULL, " +
+    "cc_addresses TEXT, " +
+    "bcc_addresses TEXT, " +
+    "reply_to TEXT, " +
+    "subject TEXT NOT NULL, " +
+    "body TEXT NOT NULL, " +
+    "content_type TEXT, " +
+    "status TEXT NOT NULL DEFAULT 'sent', " +
+    "error TEXT, " +
+    "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
+    ")",
+  "CREATE INDEX IF NOT EXISTS idx_emails_created ON emails (created_at DESC)",
+  "CREATE TABLE IF NOT EXISTS domains (" +
+    "id SERIAL PRIMARY KEY, " +
+    "domain TEXT NOT NULL UNIQUE, " +
+    "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
+    ")",
+  "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS attachments (" +
+    "id SERIAL PRIMARY KEY, " +
+    "email_id INTEGER NOT NULL, " +
+    "filename TEXT NOT NULL, " +
+    "content_type TEXT, " +
+    "size INTEGER NOT NULL, " +
+    "data TEXT NOT NULL, " +
+    "orig_filename TEXT" +
+    ")",
+  "CREATE INDEX IF NOT EXISTS idx_attachments_email ON attachments (email_id)",
+  "CREATE TABLE IF NOT EXISTS lists (" +
+    "id SERIAL PRIMARY KEY, " +
+    "name TEXT NOT NULL UNIQUE, " +
+    "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
+    ")",
+  "CREATE TABLE IF NOT EXISTS list_members (" +
+    "id SERIAL PRIMARY KEY, " +
+    "list_id INTEGER NOT NULL, " +
+    "email TEXT NOT NULL, " +
+    "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + "), " +
+    "UNIQUE (list_id, email)" +
+    ")",
+  "CREATE INDEX IF NOT EXISTS idx_list_members_list ON list_members (list_id)",
+  "CREATE TABLE IF NOT EXISTS automations (" +
+    "id SERIAL PRIMARY KEY, " +
+    "name TEXT NOT NULL, " +
+    "subject TEXT NOT NULL, " +
+    "body TEXT NOT NULL, " +
+    "content_type TEXT NOT NULL DEFAULT 'text', " +
+    "from_name TEXT, " +
+    "from_local TEXT NOT NULL DEFAULT 'noreply', " +
+    "from_domain TEXT NOT NULL, " +
+    "reply_to TEXT, " +
+    "list_id INTEGER, " +
+    "to_addresses TEXT, " +
+    "freq TEXT NOT NULL DEFAULT 'weekly', " +
+    "weekday INTEGER, " +
+    "monthday INTEGER, " +
+    "time TEXT NOT NULL DEFAULT '09:00', " +
+    "tz TEXT NOT NULL DEFAULT 'UTC', " +
+    "active INTEGER NOT NULL DEFAULT 1, " +
+    "interval_minutes INTEGER, " +
+    "interval_anchor INTEGER, " +
+    "last_run_key TEXT, " +
+    "last_run_at TEXT, " +
+    "last_status TEXT, " +
+    "last_error TEXT, " +
+    "last_sent INTEGER NOT NULL DEFAULT 0, " +
+    "last_failed INTEGER NOT NULL DEFAULT 0, " +
+    "run_count INTEGER NOT NULL DEFAULT 0, " +
+    "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
+    ")",
+];
+
+// Column migrations for databases created by older builds. Each runs
+// inside a DO-block that swallows the duplicate-column case, so a batch
+// containing them can never abort.
+function pgAddColumn(table, column, type) {
+  return (
+    "DO $$ BEGIN ALTER TABLE " + table + " ADD COLUMN " + column + " " + type +
+    "; EXCEPTION WHEN duplicate_column THEN NULL; END $$;"
+  );
+}
+
+const PG_COLUMN_MIGRATIONS = [
+  pgAddColumn("emails", "delivery_status", "TEXT"),
+  pgAddColumn("emails", "content_type", "TEXT"),
+  pgAddColumn("emails", "cc_addresses", "TEXT"),
+  pgAddColumn("emails", "bcc_addresses", "TEXT"),
+  pgAddColumn("emails", "source", "TEXT"),
+  pgAddColumn("attachments", "orig_filename", "TEXT"),
+  pgAddColumn("automations", "interval_minutes", "INTEGER"),
+  pgAddColumn("automations", "interval_anchor", "INTEGER"),
+];
 
 async function ensureSchema(env) {
   if (schemaReady || !env.DB) return;
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS emails (" +
-      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-      "resend_id TEXT, " +
-      "from_address TEXT NOT NULL, " +
-      "to_addresses TEXT NOT NULL, " +
-      "cc_addresses TEXT, " +
-      "bcc_addresses TEXT, " +
-      "reply_to TEXT, " +
-      "subject TEXT NOT NULL, " +
-      "body TEXT NOT NULL, " +
-      "content_type TEXT, " +
-      "status TEXT NOT NULL DEFAULT 'sent', " +
-      "error TEXT, " +
-      "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
-      ")"
-  ).run();
-  await env.DB.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_emails_created ON emails (created_at DESC)"
-  ).run();
-  // Migrations for databases created by older builds. "Duplicate column"
-  // errors are expected once a column exists, so those are swallowed.
-  try {
-    await env.DB.prepare("ALTER TABLE emails ADD COLUMN delivery_status TEXT").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-  try {
-    await env.DB.prepare("ALTER TABLE emails ADD COLUMN content_type TEXT").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-  try {
-    await env.DB.prepare("ALTER TABLE emails ADD COLUMN cc_addresses TEXT").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-  try {
-    await env.DB.prepare("ALTER TABLE emails ADD COLUMN bcc_addresses TEXT").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-
-  // The sending-domain list and settings, managed on the /domains page.
-  // Domains are never imported from environment variables.
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS domains (" +
-      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-      "domain TEXT NOT NULL UNIQUE, " +
-      "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
-      ")"
-  ).run();
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS settings (" +
-      "key TEXT PRIMARY KEY, " +
-      "value TEXT NOT NULL" +
-      ")"
-  ).run();
-
-  // Attachments (0.12.0): the bytes of every attached file, linked to the
-  // emails row of the attempt that carried it. orig_filename records the
-  // name a zip-wrapped file had before it was wrapped (null otherwise).
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS attachments (" +
-      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-      "email_id INTEGER NOT NULL, " +
-      "filename TEXT NOT NULL, " +
-      "content_type TEXT, " +
-      "size INTEGER NOT NULL, " +
-      "data BLOB NOT NULL, " +
-      "orig_filename TEXT" +
-      ")"
-  ).run();
-  await env.DB.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_attachments_email ON attachments (email_id)"
-  ).run();
-  // Databases created before orig_filename existed learn it here; the
-  // "duplicate column" error is expected once the column exists.
-  try {
-    await env.DB.prepare("ALTER TABLE attachments ADD COLUMN orig_filename TEXT").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-
-  // The emails.source column (0.13.0): what sent the message — "compose",
-  // "api" or "automation". Shows on /sent as a "Scheduled" marker for
-  // automation sends; the CSV export keeps its 14 columns, so the marker
-  // is deliberately not part of the export/import round-trip.
-  try {
-    await env.DB.prepare("ALTER TABLE emails ADD COLUMN source TEXT").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-
-  // Automation (0.13.0): mailing lists, their members and scheduled sends.
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS lists (" +
-      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-      "name TEXT NOT NULL UNIQUE, " +
-      "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
-      ")"
-  ).run();
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS list_members (" +
-      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-      "list_id INTEGER NOT NULL, " +
-      "email TEXT NOT NULL, " +
-      "created_at TEXT NOT NULL DEFAULT (datetime('now')), " +
-      "UNIQUE(list_id, email)" +
-      ")"
-  ).run();
-  await env.DB.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_list_members_list ON list_members (list_id)"
-  ).run();
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS automations (" +
-      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-      "name TEXT NOT NULL, " +
-      "subject TEXT NOT NULL, " +
-      "body TEXT NOT NULL, " +
-      "content_type TEXT NOT NULL DEFAULT 'text', " +
-      "from_name TEXT, " +
-      "from_local TEXT NOT NULL DEFAULT 'noreply', " +
-      "from_domain TEXT NOT NULL, " +
-      "reply_to TEXT, " +
-      "list_id INTEGER, " +
-      "to_addresses TEXT, " +
-      "freq TEXT NOT NULL DEFAULT 'weekly', " +
-      "weekday INTEGER, " +
-      "monthday INTEGER, " +
-      "time TEXT NOT NULL DEFAULT '09:00', " +
-      "tz TEXT NOT NULL DEFAULT 'UTC', " +
-      "active INTEGER NOT NULL DEFAULT 1, " +
-      "interval_minutes INTEGER, " +
-      "interval_anchor INTEGER, " +
-      "last_run_key TEXT, " +
-      "last_run_at TEXT, " +
-      "last_status TEXT, " +
-      "last_error TEXT, " +
-      "last_sent INTEGER NOT NULL DEFAULT 0, " +
-      "last_failed INTEGER NOT NULL DEFAULT 0, " +
-      "run_count INTEGER NOT NULL DEFAULT 0, " +
-      "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
-      ")"
-  ).run();
-  // Custom-interval columns for databases created before 0.13.1; the
-  // "duplicate column" errors are expected once they exist.
-  try {
-    await env.DB.prepare("ALTER TABLE automations ADD COLUMN interval_minutes INTEGER").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-  try {
-    await env.DB.prepare("ALTER TABLE automations ADD COLUMN interval_anchor INTEGER").run();
-  } catch (e) {
-    if (!String(e.message || e).includes("duplicate column")) throw e;
-  }
-
+  await env.DB.batch(
+    PG_SCHEMA_STATEMENTS.concat(PG_COLUMN_MIGRATIONS).map(function (s) {
+      return env.DB.prepare(s);
+    })
+  );
   schemaReady = true;
 }
 
@@ -538,10 +679,12 @@ export default {
   // and every minute this checks every active schedule in its own
   // timezone and sends the ones that are due.
   async scheduled(event, env, ctx) {
+    ensureDb(env);
     await runDueAutomations(env);
   },
 
   async fetch(request, env, ctx) {
+    ensureDb(env);
     const url = new URL(request.url);
     const showLogout = !!env.PASSWORD;
     // Secure only over https: browsers refuse to STORE a Secure cookie on
@@ -659,7 +802,7 @@ export default {
       const token = url.searchParams.get("token") || "";
       if (!env.DB) {
         return new Response(
-          "No D1 database is bound as DB.",
+          "No database: set the NEON_KEY secret to your Neon connection string.",
           { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8" } }
         );
       }
@@ -717,7 +860,7 @@ export default {
           reads.push(
             env.DB.prepare("SELECT *, " + ATTACHMENT_SUBSELECTS + "FROM emails" + whereSql + " ORDER BY id DESC LIMIT 200")
               .bind(...binds).all(),
-            env.DB.prepare("SELECT COUNT(*) AS c FROM emails" + whereSql).bind(...binds).first()
+            env.DB.prepare("SELECT COUNT(*)::int AS c FROM emails" + whereSql).bind(...binds).first()
           );
         } else {
           reads.push(env.DB.prepare("SELECT *, " + ATTACHMENT_SUBSELECTS + "FROM emails ORDER BY id DESC LIMIT 200").all());
@@ -727,7 +870,7 @@ export default {
         rows = (settled[1] && settled[1].results) || [];
         if (filtered) totalMatches = settled[2] ? (settled[2].c || 0) : rows.length;
       } catch (err) {
-        return new Response("Failed to read from D1: " + err.message, { status: 500 });
+        return new Response("Failed to read from the database: " + err.message, { status: 500 });
       }
 
       return new Response(
@@ -749,7 +892,7 @@ export default {
       if (denied) return denied;
       if (!env.DB) {
         return new Response(
-          "No D1 database is bound as DB.",
+          "No database: set the NEON_KEY secret to your Neon connection string.",
           { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8" } }
         );
       }
@@ -762,7 +905,7 @@ export default {
         const result = await env.DB.prepare("SELECT * FROM emails ORDER BY id DESC").all();
         rows = result.results || [];
       } catch (err) {
-        return new Response("Failed to read from D1: " + err.message, { status: 500 });
+        return new Response("Failed to read from the database: " + err.message, { status: 500 });
       }
 
       const header =
@@ -802,7 +945,7 @@ export default {
       const denied = await requirePage(request, env, url);
       if (denied) return denied;
       if (!env.DB) {
-        return new Response("No D1 database is bound as DB.", {
+        return new Response("No database: set the NEON_KEY secret to your Neon connection string.", {
           status: 500,
           headers: { "Content-Type": "text/plain; charset=utf-8" },
         });
@@ -817,7 +960,7 @@ export default {
           "SELECT filename, content_type, size, data FROM attachments WHERE id = ?"
         ).bind(Number(m[1])).first();
       } catch (err) {
-        return new Response("Failed to read from D1: " + err.message, { status: 500 });
+        return new Response("Failed to read from the database: " + err.message, { status: 500 });
       }
       if (!row) {
         return new Response("Attachment not found", {
@@ -826,8 +969,9 @@ export default {
         });
       }
 
-      const raw = row.data;
-      const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw || 0);
+      // data rides as base64 text (the JSON wire protocol carries no
+      // binary), so it is decoded back to the exact original bytes here.
+      const bytes = base64ToBytes(String(row.data || ""));
       const name = String(row.filename || "attachment");
       const asciiName = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
       const safeType = /^[\w.\/+ -]{1,100}$/.test(String(row.content_type || ""))
@@ -898,7 +1042,7 @@ export default {
         return json({ success: false, error: "Unauthorized." }, 401);
       }
       if (!env.DB) {
-        return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+        return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       }
       if (!env.RESEND_KEY) {
         return json({ success: false, error: "RESEND_KEY is not set." }, 500);
@@ -917,7 +1061,7 @@ export default {
         return json({ success: false, error: "Unauthorized." }, 401);
       }
       if (!env.DB) {
-        return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+        return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       }
       await ensureSchema(env);
 
@@ -956,7 +1100,7 @@ export default {
         const content =
           '<div class="page-head"><h1>Domains</h1></div>' +
           '<div class="card">' +
-          '<div class="warn">Domain management needs a D1 database bound as DB.</div>' +
+          '<div class="warn">Domain management needs a database — set the NEON_KEY secret to your Neon connection string.</div>' +
           '<p class="muted">Bind a database, then add your sending domains here.</p>' +
           "</div>";
         return new Response(
@@ -984,7 +1128,7 @@ export default {
         return json({ success: false, error: "Unauthorized." }, 401);
       }
       if (!env.DB) {
-        return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+        return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       }
       await ensureSchema(env);
 
@@ -1026,7 +1170,7 @@ export default {
         return json({ success: false, error: "Unauthorized." }, 401);
       }
       if (!env.DB) {
-        return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+        return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       }
       await ensureSchema(env);
 
@@ -1043,7 +1187,7 @@ export default {
       }
 
       try {
-        const countRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM domains").first();
+        const countRow = await env.DB.prepare("SELECT COUNT(*)::int AS c FROM domains").first();
         if (countRow && countRow.c && countRow.c <= 1) {
           return json(
             { success: false, error: "At least one domain must remain — add another before removing this one." },
@@ -1075,7 +1219,7 @@ export default {
         return json({ success: false, error: "Unauthorized." }, 401);
       }
       if (!env.DB) {
-        return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+        return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       }
       await ensureSchema(env);
 
@@ -1120,7 +1264,7 @@ export default {
         const content =
           '<div class="page-head"><h1>Automation</h1></div>' +
           '<div class="card">' +
-          '<div class="warn">Automation needs a D1 database bound as DB.</div>' +
+          '<div class="warn">Automation needs a database — set the NEON_KEY secret to your Neon connection string.</div>' +
           '<p class="muted">Bind a database, then set up mailing lists and scheduled sends here.</p>' +
           "</div>";
         return new Response(
@@ -1153,7 +1297,7 @@ export default {
         memberRows = reads[2].results || [];
         autoRows = reads[3].results || [];
       } catch (err) {
-        return new Response("Failed to read from D1: " + err.message, { status: 500 });
+        return new Response("Failed to read from the database: " + err.message, { status: 500 });
       }
 
       const members = {};
@@ -1187,7 +1331,7 @@ export default {
     // Create a scheduled send
     if (request.method === "POST" && url.pathname === "/automation/add") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       if (!env.RESEND_KEY) return json({ success: false, error: "RESEND_KEY is not set." }, 500);
       await ensureSchema(env);
       let body;
@@ -1216,7 +1360,7 @@ export default {
     // Edit a scheduled send (the full form) or flip its Active flag
     if (request.method === "POST" && url.pathname === "/automation/update") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       if (!env.RESEND_KEY) return json({ success: false, error: "RESEND_KEY is not set." }, 500);
       await ensureSchema(env);
       let body;
@@ -1256,7 +1400,7 @@ export default {
     // Delete a scheduled send
     if (request.method === "POST" && url.pathname === "/automation/remove") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       await ensureSchema(env);
       let body;
       try { body = await request.json(); } catch {
@@ -1279,7 +1423,7 @@ export default {
     // touch the occurrence key, so the schedule itself keeps its rhythm)
     if (request.method === "POST" && url.pathname === "/automation/run") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       if (!env.RESEND_KEY) return json({ success: false, error: "RESEND_KEY is not set." }, 500);
       await ensureSchema(env);
       let body;
@@ -1308,7 +1452,7 @@ export default {
     // Create a mailing list
     if (request.method === "POST" && url.pathname === "/lists/add") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       await ensureSchema(env);
       let body;
       try { body = await request.json(); } catch {
@@ -1321,7 +1465,7 @@ export default {
       try {
         await env.DB.prepare("INSERT INTO lists (name) VALUES (?)").bind(name).run();
       } catch (err) {
-        if (String(err.message || err).includes("UNIQUE")) {
+        if (/unique|duplicate/i.test(String(err.message || err))) {
           return json({ success: false, error: "A list called " + JSON.stringify(name) + " already exists." }, 400);
         }
         return json({ success: false, error: "Could not save the list: " + err.message }, 500);
@@ -1332,7 +1476,7 @@ export default {
     // Delete a mailing list — refused while a schedule still targets it
     if (request.method === "POST" && url.pathname === "/lists/remove") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       await ensureSchema(env);
       let body;
       try { body = await request.json(); } catch {
@@ -1341,7 +1485,7 @@ export default {
       const id = parseInt(body && body.id, 10);
       if (isNaN(id)) return json({ success: false, error: "Which list?" }, 400);
       try {
-        const used = await env.DB.prepare("SELECT COUNT(*) AS c FROM automations WHERE list_id = ?")
+        const used = await env.DB.prepare("SELECT COUNT(*)::int AS c FROM automations WHERE list_id = ?")
           .bind(id).first();
         if (used && used.c) {
           return json(
@@ -1368,7 +1512,7 @@ export default {
     // silently skipped), the rest are reported back with reasons.
     if (request.method === "POST" && url.pathname === "/lists/members/add") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       await ensureSchema(env);
       let body;
       try { body = await request.json(); } catch {
@@ -1405,9 +1549,9 @@ export default {
       let added = 0;
       let duplicates = 0;
       try {
-        const countRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM list_members WHERE list_id = ?")
+        const countRow = await env.DB.prepare("SELECT COUNT(*)::int AS c FROM list_members WHERE list_id = ?")
           .bind(listId).first();
-        const current = countRow ? countRow.c || 0 : 0;
+        const current = countRow ? Number(countRow.c || 0) : 0;
         if (current + valid.length > MAX_LIST_MEMBERS) {
           return json(
             { success: false, error: "That would exceed the " + MAX_LIST_MEMBERS + "-member cap per list (currently " + current + ")." },
@@ -1418,8 +1562,9 @@ export default {
           const chunk = valid.slice(i, i + 50);
           const results = await env.DB.batch(
             chunk.map(function (e) {
-              return env.DB.prepare("INSERT OR IGNORE INTO list_members (list_id, email) VALUES (?, ?)")
-                .bind(listId, e);
+              return env.DB.prepare(
+                "INSERT INTO list_members (list_id, email) VALUES (?, ?) ON CONFLICT DO NOTHING"
+              ).bind(listId, e);
             })
           );
           for (const r of results) {
@@ -1436,7 +1581,7 @@ export default {
     // Remove one member
     if (request.method === "POST" && url.pathname === "/lists/members/remove") {
       if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
-      if (!env.DB) return json({ success: false, error: "No D1 database is bound as DB." }, 500);
+      if (!env.DB) return json({ success: false, error: "No database: set the NEON_KEY secret to your Neon connection string." }, 500);
       await ensureSchema(env);
       let body;
       try { body = await request.json(); } catch {
@@ -1461,7 +1606,7 @@ export default {
       const denied = await requirePage(request, env, url);
       if (denied) return denied;
       if (!env.DB) {
-        return new Response("No D1 database is bound as DB.", {
+        return new Response("No database: set the NEON_KEY secret to your Neon connection string.", {
           status: 500,
           headers: { "Content-Type": "text/plain; charset=utf-8" },
         });
@@ -1476,7 +1621,7 @@ export default {
           .bind(id).all();
         rows = r.results || [];
       } catch (err) {
-        return new Response("Failed to read from D1: " + err.message, { status: 500 });
+        return new Response("Failed to read from the database: " + err.message, { status: 500 });
       }
       if (!list) return new Response("List not found", { status: 404 });
 
@@ -1771,7 +1916,7 @@ async function storeAttachments(env, rowId, files) {
     const statements = files.map(function (f) {
       return env.DB.prepare(
         "INSERT INTO attachments (email_id, filename, content_type, size, data, orig_filename) VALUES (?, ?, ?, ?, ?, ?)"
-      ).bind(rowId, f.name, f.type || null, f.bytes.byteLength, f.bytes, f.orig || null);
+      ).bind(rowId, f.name, f.type || null, f.bytes.byteLength, bytesToBase64(f.bytes), f.orig || null);
     });
     for (let i = 0; i < statements.length; i += 50) {
       await env.DB.batch(statements.slice(i, i + 50));
@@ -2154,7 +2299,7 @@ async function handleImport(request, env, url) {
     if (env.PASSWORD) return redirect("/login?next=" + encodeURIComponent("/sent"));
     return new Response("Unauthorized", { status: 401 });
   }
-  if (!env.DB) return importRedirect(url, null, "No D1 database is bound as DB.");
+  if (!env.DB) return importRedirect(url, null, "No database: set the NEON_KEY secret to your Neon connection string.");
   await ensureSchema(env);
 
   let form;
@@ -2257,11 +2402,11 @@ async function handleImport(request, env, url) {
       // one duplicate shape left to catch. NULL and "" normalize equal.
       try {
         const dup = await env.DB.prepare(
-          "SELECT 1 FROM emails WHERE IFNULL(created_at,'') = ? AND status = ? " +
-          "AND IFNULL(delivery_status,'') = ? AND from_address = ? AND to_addresses = ? " +
-          "AND IFNULL(cc_addresses,'') = ? AND IFNULL(bcc_addresses,'') = ? " +
-          "AND IFNULL(reply_to,'') = ? AND subject = ? AND IFNULL(content_type,'') = ? " +
-          "AND body = ? AND IFNULL(error,'') = ? LIMIT 1"
+          "SELECT 1 FROM emails WHERE COALESCE(created_at,'') = ? AND status = ? " +
+          "AND COALESCE(delivery_status,'') = ? AND from_address = ? AND to_addresses = ? " +
+          "AND COALESCE(cc_addresses,'') = ? AND COALESCE(bcc_addresses,'') = ? " +
+          "AND COALESCE(reply_to,'') = ? AND subject = ? AND COALESCE(content_type,'') = ? " +
+          "AND body = ? AND COALESCE(error,'') = ? LIMIT 1"
         ).bind(
           c.created_at, c.status, c.delivery_status, c.from_address, c.to_addresses,
           c.cc_addresses, c.bcc_addresses, c.reply_to, c.subject, c.content_type,
@@ -2306,6 +2451,15 @@ async function handleImport(request, env, url) {
       for (let i = 0; i < statements.length; i += 50) {
         await env.DB.batch(statements.slice(i, i + 50));
       }
+      // Imported rows carry explicit ids, which Postgres ignores when
+      // advancing its id sequence — sync it, or the next fresh insert
+      // would collide with an imported id.
+      try {
+        await env.DB.prepare(
+          "SELECT setval(pg_get_serial_sequence('emails', 'id'), " +
+          "GREATEST((SELECT COALESCE(MAX(id), 0) FROM emails), 1), true)"
+        ).first();
+      } catch {}
     } catch (err) {
       return importRedirect(url, null, "Could not write to the database: " + err.message);
     }
@@ -2485,7 +2639,7 @@ async function countRejected(env) {
   if (!env.DB) return 0;
   try {
     const r = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM emails WHERE status = 'failed'"
+      "SELECT COUNT(*)::int AS c FROM emails WHERE status = 'failed'"
     ).first();
     return r && r.c ? r.c : 0;
   } catch {
@@ -2495,22 +2649,26 @@ async function countRejected(env) {
 
 // --- D1 fallback stats (used only if Resend is unreachable) -------------
 async function getD1Stats(env) {
-  const scalar = async (sql) => {
+  const scalar = async (sql, args) => {
     try {
-      const r = await env.DB.prepare(sql).first();
-      return r && r.c ? r.c : 0;
+      const r = await env.DB.prepare(sql).bind(...(args || [])).first();
+      return r && r.c ? Number(r.c) : 0;
     } catch {
       return 0;
     }
   };
 
+  // Cutoffs are computed here in the same "YYYY-MM-DD HH:MM:SS" text the
+  // created_at column uses, so the comparisons stay plain text compares.
+  const cut = (days) =>
+    new Date(Date.now() - days * 86400000).toISOString().slice(0, 19).replace("T", " ");
   const counts = await Promise.all([
-    scalar("SELECT COUNT(*) AS c FROM emails"),
-    scalar("SELECT COUNT(*) AS c FROM emails WHERE status = 'sent'"),
-    scalar("SELECT COUNT(*) AS c FROM emails WHERE status = 'failed'"),
-    scalar("SELECT COUNT(*) AS c FROM emails WHERE status = 'sent' AND created_at >= datetime('now', '-1 day')"),
-    scalar("SELECT COUNT(*) AS c FROM emails WHERE status = 'sent' AND created_at >= datetime('now', '-7 days')"),
-    scalar("SELECT COUNT(*) AS c FROM emails WHERE status = 'sent' AND created_at >= datetime('now', '-30 days')"),
+    scalar("SELECT COUNT(*)::int AS c FROM emails"),
+    scalar("SELECT COUNT(*)::int AS c FROM emails WHERE status = 'sent'"),
+    scalar("SELECT COUNT(*)::int AS c FROM emails WHERE status = 'failed'"),
+    scalar("SELECT COUNT(*)::int AS c FROM emails WHERE status = 'sent' AND created_at >= ?", [cut(1)]),
+    scalar("SELECT COUNT(*)::int AS c FROM emails WHERE status = 'sent' AND created_at >= ?", [cut(7)]),
+    scalar("SELECT COUNT(*)::int AS c FROM emails WHERE status = 'sent' AND created_at >= ?", [cut(30)]),
   ]);
   const total = counts[0];
   const sent = counts[1];
@@ -2521,22 +2679,23 @@ async function getD1Stats(env) {
 
   // The three heavier reads run concurrently with each other (each is
   // individually best-effort, matching the previous per-read try/catch).
-  const safeAll = async (sql) => {
+  const safeAll = async (sql, args) => {
     try {
-      return await env.DB.prepare(sql).all();
+      return await env.DB.prepare(sql).bind(...(args || [])).all();
     } catch {
       return { results: [] };
     }
   };
   const [perDayRes, recipRes, deliveryRes] = await Promise.all([
     safeAll(
-      "SELECT date(created_at) AS day, COUNT(*) AS c, " +
-      "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS f " +
-      "FROM emails WHERE created_at >= datetime('now', '-13 days') GROUP BY day"
+      "SELECT substr(created_at, 1, 10) AS day, COUNT(*)::int AS c, " +
+      "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int AS f " +
+      "FROM emails WHERE created_at >= ? GROUP BY 1 ORDER BY 1",
+      [cut(13)]
     ),
     safeAll("SELECT to_addresses FROM emails ORDER BY id DESC LIMIT 500"),
     safeAll(
-      "SELECT delivery_status AS s, COUNT(*) AS c " +
+      "SELECT delivery_status AS s, COUNT(*)::int AS c " +
       "FROM emails WHERE delivery_status IS NOT NULL GROUP BY delivery_status ORDER BY c DESC"
     ),
   ]);
@@ -2680,13 +2839,13 @@ async function getStorageInfo(env) {
     capBytes: DEFAULT_DB_CAP_BYTES,
     capIsDefault: true,
   };
-  // One batched round trip for the three data reads (D1 runs the whole
-  // batch as one call); the PRAGMAs stay outside it — a failing PRAGMA
-  // would sink the batch — and run concurrently with each other.
+  // One batched round trip. Postgres answers the real on-disk size with
+  // pg_database_size — no more best-effort PRAGMAs — and the SUMs ride
+  // as int8 text, so the few aggregates convert explicitly with Number().
   try {
     const results = await env.DB.batch([
       env.DB.prepare(
-        "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM attachments"
+        "SELECT COUNT(*)::int AS n, COALESCE(SUM(size), 0)::bigint AS b FROM attachments"
       ),
       env.DB.prepare("SELECT value FROM settings WHERE key = 'db_cap_mb'"),
       env.DB.prepare(
@@ -2696,13 +2855,14 @@ async function getStorageInfo(env) {
         "LENGTH(COALESCE(bcc_addresses, '')) + LENGTH(COALESCE(from_address, '')) + " +
         "LENGTH(COALESCE(reply_to, '')) + LENGTH(COALESCE(resend_id, '')) + " +
         "LENGTH(COALESCE(delivery_status, '')) + LENGTH(COALESCE(content_type, '')) + " +
-        "LENGTH(COALESCE(error, '')) + 96), 0) AS b FROM emails"
+        "LENGTH(COALESCE(error, '')) + 96), 0)::bigint AS b FROM emails"
       ),
+      env.DB.prepare("SELECT pg_database_size(current_database())::bigint AS size"),
     ]);
     const rows = (i) => (results && results[i] && results[i].results ? results[i].results[0] : null);
     const a = rows(0);
-    out.files = (a && a.n) || 0;
-    out.attachmentBytes = (a && a.b) || 0;
+    out.files = Number((a && a.n) || 0);
+    out.attachmentBytes = Number((a && a.b) || 0);
     // The saved limit — the Size limit field writes it here as megabytes.
     // Nothing stored (or an unreadable value) keeps the default cap.
     const c = rows(1);
@@ -2712,16 +2872,10 @@ async function getStorageInfo(env) {
       out.capIsDefault = false;
     }
     const t = rows(2);
-    out.textBytes = (t && t.b) || 0;
-  } catch {}
-  try {
-    const [pc, ps] = await Promise.all([
-      env.DB.prepare("PRAGMA page_count").first(),
-      env.DB.prepare("PRAGMA page_size").first(),
-    ]);
-    const pageCount = pc ? Number(pc.page_count !== undefined ? pc.page_count : Object.values(pc)[0]) : 0;
-    const pageSize = ps ? Number(ps.page_size !== undefined ? ps.page_size : Object.values(ps)[0]) : 0;
-    if (pageCount > 0 && pageSize > 0) out.dbBytes = pageCount * pageSize;
+    out.textBytes = Number((t && t.b) || 0);
+    const s = rows(3);
+    const size = Number((s && s.size) || 0);
+    if (size > 0) out.dbBytes = size;
   } catch {}
   return out;
 }
@@ -3613,7 +3767,7 @@ function renderPage(domains, token, showLogout) {
       <label for="attachments" class="btn ghost small">Add files</label>
     </div>
     <ul id="attachment-list" class="attach-list" hidden></ul>
-    <div class="hint" id="attachment-hint">Optional — any file type accepted. Up to 10 files, 1.5 MB each, 25 MB total. Types email providers refuse (like .js or .exe) travel as a .zip with the original file inside. Archived with the message in D1 and sent via Resend.</div>
+    <div class="hint" id="attachment-hint">Optional — any file type accepted. Up to 10 files, 1.5 MB each, 25 MB total. Types email providers refuse (like .js or .exe) travel as a .zip with the original file inside. Archived with the message in your database and sent via Resend.</div>
     <button id="submit-btn" type="submit" class="btn block">Send email</button>
   </form>
   <div class="status" id="status"></div>
@@ -3725,7 +3879,7 @@ function renderPage(domains, token, showLogout) {
   var ATT_MAX_FILES = 10;
   var ATT_MAX_FILE = 1572864;  /* 1.5 MB — kept in sync with the server */
   var ATT_MAX_TOTAL = 26214400; /* 25 MB */
-  var ATT_HINT = "Optional — up to 10 files, 1.5 MB each, 25 MB total. Archived with the message in D1 and sent via Resend.";
+  var ATT_HINT = "Optional — up to 10 files, 1.5 MB each, 25 MB total. Archived with the message in your database and sent via Resend.";
   // A file input replaces its whole selection on every pick, which is why
   // a second pass used to cover the first. The list therefore lives in the
   // "picked" array instead: every change ADDS to it and then clears the
