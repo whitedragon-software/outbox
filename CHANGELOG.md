@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.14.1
+
+### Changed
+- **The last D1-era copy is gone from the interface.** The size-limit hint
+  on `/usage` no longer describes "your D1 database: 500 MB on the Free
+  plan, 10 GB on Workers Paid" — it now says to match the limit to the
+  Neon plan (the free plan stores 0.5 GB, paid plans more). The sidebar
+  footer and the page subtitles now read "delivered via Resend · stored
+  on Neon", and a size above 10 GB is refused with a provider-neutral
+  message. A handful of internal comments still describing D1 storage
+  and PRAGMA introspection were corrected to describe the Postgres
+  reality (the function behind the D1-fallback stats is also renamed to
+  `getLocalStats`).
+- **Attachment caps now follow Resend, not the database.** The old 1.5 MB
+  per-file ceiling existed because D1 capped a single row near 2 MB;
+  Postgres on Neon has no practical per-row size limit (large values
+  spill to TOAST), so the per-file cap rises to **10 MB**. The 25 MB
+  per-message total is unchanged — that one was already Resend-driven
+  (40 MB per message after base64 encoding; base64 inflates by a third,
+  so 25 MB raw stays safely under it). The compose page, the client-side
+  checks and every error message reflect the new numbers.
+
+### Verified
+- The full integration suite (106 checks) passes against real PostgreSQL
+  through the Neon wire-protocol bridge, including large-attachment
+  sends; no test asserted the old 1.5 MB ceiling.
+
 ## 0.14.0
 
 ### Changed
