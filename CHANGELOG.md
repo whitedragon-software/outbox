@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.15.0
+
+### Added
+- **Receiving.** Outbox now takes incoming mail: Cloudflare Email Routing
+  delivers messages addressed to any of your domains straight into the
+  Worker's new `email()` handler, where they are parsed (with postal-mime
+  v4.3.1, vendored into the single file and wrapped in its own scope) and
+  stored in a new `inbox` table in Neon. Mail for domains that are not in
+  the Domains list is bounced, not collected. The MIME parsing library
+  rides inside `_worker.js` — no npm packages, no build step, the one-file
+  deploy model holds.
+- **The Inbox page** (`/inbox`): a thread list — sender, subject, snippet,
+  which mailbox received it, reply count, last activity — with unread
+  messages marked and an unread counter in the sidebar on every page (the
+  badge fills itself from `/inbox/unread`). Opening a thread shows the
+  whole conversation in order — plain-text bodies as text, HTML bodies in
+  a sandboxed iframe — marks it read, and offers the reply form and a
+  Delete-thread button.
+- **Replies that stay in the thread.** The reply form sends from the
+  mailbox that received the mail ("Re: " subject added automatically) and
+  sets real threading headers: `In-Reply-To` points at the newest message
+  in the thread, `References` carries the whole chain, and the reply gets
+  its own generated `Message-ID` (`<outbox-…@your-domain>`). Mail clients
+  group it correctly out there, and inside the inbox the reply lands in
+  the same thread — including an inbound answer to our answer, which
+  joins the existing thread through the References chain.
+- **Customizable signatures, on by default.** Every outgoing message —
+  compose, API sends and replies (automation schedules are deliberately
+  left clean) — gets a signature appended automatically. The default is
+  the two-line `{name} ({email})` + "Sent from outbox" with the GitHub
+  link rendered as a real hyperlink in HTML mail; the compose page gained
+  a Signature editor (stored in the settings table) where the template can
+  be changed, `{name}` / `{email}` fill in from the sending identity, and
+  `[text](url)` becomes a link in HTML (and "text (url)" in plain text).
+  Saving an empty template restores the default.
+
+### Verified
+- The full integration suite grew to **141 checks** and passes against
+  real PostgreSQL: inbound mail stored and threaded, unknown domains
+  bounced, unread counting, read-on-open, replies with correct threading
+  headers and signatures, their replies joining the same thread, the
+  signature editor round-trip, and thread deletion.
+
+### Limitations (new, documented)
+- Inbound attachments are not stored yet — the message body is (text and
+  HTML); the attachments ride in with the raw mail and are parsed for
+  structure only.
+- Receiving requires Cloudflare Email Routing enabled for the domain
+  (its MX records point at Cloudflare) with the catch-all rule set to
+  "Send to Worker" → outbox; the README walks through it.
+
 ## 0.14.1
 
 ### Changed
