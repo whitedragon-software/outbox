@@ -2,13 +2,15 @@
 
 A single-file Cloudflare Worker that sends email through Resend from your own
 domains: a compose form (To, CC and BCC) with live HTML preview and file
-attachments of any type, a complete send history in D1 with rendered previews
+attachments of any type, a complete send history in Neon Postgres with
+rendered previews
 and downloadable attachments, whole-archive search, one-click CSV export and
 import, an Automation tab — mailing lists plus scheduled sends ("every
 Wednesday at 09:00, my timezone", or "every 6 hours" on a custom
 interval) fired by a Cloudflare cron trigger — and a
 usage dashboard that reads live from Resend so the numbers always match the
-provider's, with a database storage meter showing how much of D1 the archive
+provider's, with a database storage meter showing how much of the Neon
+database the archive
 occupies and how much is left. All five pages share one redesigned dashboard
 shell — sidebar navigation on desktop, a top bar on mobile — with a
 light/dark theme toggle, light by default. Optional password login; the
@@ -22,27 +24,35 @@ https://outbox.<username>.workers.dev/
 - `_worker.js`: the Worker. Deploy this file as-is; no build step, no
   dependencies, no schema to run — it creates its own database tables on
   first use.
-- `wrangler.jsonc`: config for CLI deploys only, including the D1 binding.
-  The dashboard route needs none of it.
+- `wrangler.jsonc`: config for CLI deploys only. The dashboard route
+  needs none of it — even the database lives behind a secret now.
 - `CHANGELOG.md`: what changed in each build.
 
 ---
 
 ## Deploy
 
+Set up the database first. Create a free account at [neon.tech](https://neon.tech),
+create a project, and copy the Postgres connection string it shows —
+`postgresql://user:password@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require`.
+That string **is** the database credential, and it goes into the Worker as
+the `NEON_KEY` secret — set exactly like `RESEND_KEY`.
+
 Paste `_worker.js` into the Worker editor in the Cloudflare dashboard:
 create a Worker, replace the boilerplate with the file's contents, then
-create the database in the dashboard — Storage & Databases → D1 SQL
-Database → Create, the name is up to you — and connect it there: open the
-Worker's Settings → Bindings, add a D1 binding named `DB`, and point it at
-that database. The binding name must be `DB`; the database itself can be
-called anything. Under the same Settings, add the `RESEND_KEY` secret and,
-optionally, a `PASSWORD` secret (login screen). For the Automation tab,
-add a cron trigger on the same page: Settings → Trigger events → Cron
-triggers, and add `* * * * *` (every minute — the scheduled-send engine
-checks its schedules on each tick). Deploy, open the Worker's URL, go to
-**Domains**, and add your first sending domain. Done — no config file, no
-CLI. The free tier is enough.
+open Settings → Variables and Secrets and add **`NEON_KEY`** as a *Secret*
+with the Neon connection string as its value. Add the `RESEND_KEY` secret
+and, optionally, a `PASSWORD` secret (login screen) the same way. For the
+Automation tab, add a cron trigger on the same page: Settings → Trigger
+events → Cron triggers → `* * * * *` (every minute — the scheduled-send
+engine checks its schedules on each tick). Deploy, open the Worker's URL,
+go to **Domains**, and add your first sending domain. Done — no config
+file, no CLI, no Cloudflare database to create: the schema builds itself
+in Neon on first use. The Neon free tier is enough.
+
+For production volumes, Neon's pooled connection string (the one with
+`-pooler` in the host) works unchanged — Outbox talks HTTP to Neon's SQL
+endpoint, not raw TCP, so there are no connection limits to manage.
 
 Or deploy from the command line with a `wrangler.jsonc` (comments allowed):
 
@@ -51,33 +61,26 @@ Or deploy from the command line with a `wrangler.jsonc` (comments allowed):
   "name": "outbox",
   "main": "_worker.js",
   "compatibility_date": "2026-10-01",
-  "d1_databases": [
-    {
-      "binding": "DB",               // the Worker reads this name — keep it
-      "database_name": "outbox",     // the database's name as it was created
-      "database_id": "00000000-0000-0000-0000-000000000000"  // replace with yours: npx wrangler d1 list
-    }
-  ],
   "triggers": {
     "crons": ["* * * * *"]           // fires the Automation engine every minute
   }
 }
 ```
 
-The config carries the D1 binding now, so a CLI deploy is self-contained —
-no trip through the dashboard's binding settings. Create the database first
-(`npx wrangler d1 create outbox`, or reuse one that exists) and put its UUID
-into `database_id`; `npx wrangler d1 list` shows the IDs, and
-`database_name` must match the database's actual name. `binding` stays `DB` —
-the name the Worker reads. If you set the Worker up in the dashboard and
-later switch to `wrangler deploy`, fill in that database's ID first: the
-config's binding is what a deploy applies.
+The config carries no database binding at all now — the connection string
+travels as the `NEON_KEY` secret, set once before the first deploy:
 
 ```
+npx wrangler secret put NEON_KEY    # paste the Neon connection string
 npx wrangler secret put RESEND_KEY
-npx wrangler secret put PASSWORD   # optional
+npx wrangler secret put PASSWORD    # optional
 npx wrangler deploy
 ```
+
+`npx wrangler secret put` prompts for the value; paste the connection
+string from the Neon dashboard. If you set the Worker up in the dashboard
+and later switch to `wrangler deploy`, the secrets and the cron trigger you
+made there stay put — the config only adds the cron trigger formally.
 
 Wrangler picks up `wrangler.jsonc` automatically — no flag needed. The
 config's `triggers.crons` entry registers the every-minute cron trigger the
@@ -180,10 +183,12 @@ again adds to the list instead of replacing it, so files gathered across
 several picks all ride along. Each file shows its name and size with a
 Remove button, duplicates of files already listed are skipped, and a file
 that breaks a cap is refused on the spot with the reason — the caps are 10
-files per message, 1.5 MB per file (D1 keeps about 2 MB in one row, so the
-cap stays under it) and 25 MB of files per message (Resend's ceiling is 40
+files per message, 1.5 MB per file (a ceiling inherited from the older
+D1 storage, kept for parity — Postgres has no such row limit) and 25 MB of
+files per message (Resend's ceiling is 40
 MB after base64 encoding, and base64 inflates by a third, so 25 MB raw
-stays under it). Sent files are stored with the message in D1 and appear
+stays under it). Sent files are stored with the message in the database
+and appear
 on `/sent` with a download link each.
 
 **Every file extension is accepted.** Outbox keeps no allowlist or
@@ -250,7 +255,8 @@ rendered preview automatically, with the raw source collapsed under a
 archive — successes and failures both — as `outbox-export-<date>.csv`,
 Excel- and Sheets-safe (RFC 4180 quoting, UTF-8 BOM, CRLF).
 
-The same page also shows the database itself: how much of D1 the archive
+The same page also shows the database itself: how much of the Neon
+database the archive
 occupies — attachments plus the text rows, or the real file size when
 SQLite's `PRAGMA page_count` and `page_size` answer — measured against a
 size limit and shown as used, free and the percentage of the cap, in MB
@@ -288,7 +294,7 @@ with a single inline `onchange` as the only JavaScript.
 ## Automation
 
 The **Automation** tab is two tools on one page: mailing lists and
-scheduled sends. Everything is stored in D1 next to the rest of the
+scheduled sends. Everything is stored in Postgres next to the rest of the
 archive; nothing here is configured through environment variables.
 
 **Mailing lists** sit in the top card. Create one with a name, then open
@@ -343,10 +349,11 @@ entry in `wrangler.jsonc`. On each tick every active schedule is checked
 against the wall clock **in its own timezone** (day-of-week rules and
 the minute both evaluated locally, so DST is handled by the zone
 itself); the ones whose minute has arrived send. Each occurrence fires
-**exactly once** — the tick claims the occurrence in D1 before sending,
+**exactly once** — the tick claims the occurrence in the database before
+sending,
 so overlapping ticks or a second trigger cannot double-send. Recipients
 go out in batches of 50 (Resend's per-message cap), every batch is
-logged in D1 like a normal send and marked **Scheduled** on `/sent`,
+logged like a normal send and marked **Scheduled** on `/sent`,
 and the schedule row records the outcome. If the Worker is down at the
 scheduled minute and comes back later the same day, the send still goes
 out late; a whole day missed is skipped, not queued.
@@ -388,7 +395,7 @@ export and import carry no attachment contents — the export keeps its 14
 columns, so an export/import round-trip restores the history but not the
 files.
 
-**Domains.** The sending-domain list is a D1 table, edited only at
+**Domains.** The sending-domain list is a Postgres table, edited only at
 `/domains` — environment variables are never consulted. Add and remove as
 you like; the default is whichever domain you mark with *Set default*
 (the oldest entry until you pick one, and again if the default is removed).
@@ -409,7 +416,8 @@ redirect is confined to same-site paths: protocol-relative starts and
 backslashes (which browsers read as `/`) are refused, so the `next`
 parameter can never be turned into an open redirect.
 
-**History.** Every send attempt — success *and* failure — is written to D1
+**History.** Every send attempt — success *and* failure — is written to
+Postgres
 in the same request. The `emails` table is created automatically on first
 use (`CREATE TABLE IF NOT EXISTS`, so it never touches existing data), the
 `delivery_status`, `content_type`, `cc_addresses` and `bcc_addresses`
@@ -436,18 +444,21 @@ change is involved.
 **Usage.** `/usage` calls Resend's list endpoint on every page load and
 computes all numbers from Resend's own records — the one exception is
 "Rejected (worker log)", since sends Resend refused outright never enter
-Resend's list. The Worker then reconciles D1 against Resend's list,
+Resend's list. The Worker then reconciles the database against Resend's
+list,
 importing sends it never logged and refreshing delivery statuses;
 reconciliation is best-effort and never blocks the page. If Resend is
-unreachable, the page falls back to D1 stats with a red warning naming the
+unreachable, the page falls back to database stats with a red warning
+naming the
 data source. The response shape is handled defensively (`{"data": [...]}` 
 or a bare array); if Resend changes it, `/usage` degrades to the fallback
 rather than breaking. The storage card is the one number that comes from
-D1 rather than Resend: the archive's size against the limit stored in
+the database rather than Resend: the archive's size against the limit
+stored in
 `settings` — 10 GB by default, settable on the page — shown used, free and
 as a percentage, with the meter turning red at 90%.
 
-**Automation.** Lists, members and schedules live in their own D1
+**Automation.** Lists, members and schedules live in their own Postgres
 tables (`lists`, `list_members`, `automations`) created by the same
 first-use bootstrap as the rest of the schema. The cron handler reads
 every active automation, computes the current date and time in the
@@ -469,6 +480,21 @@ so saving never fires an immediate send. Validation on add/update
 mirrors the compose rules: recipient format and caps, sender domain
 against the stored list, Reply-To format, weekday 0–6, month-day 1–28,
 `HH:MM` 24-hour time, and the timezone checked through `Intl` itself.
+
+**Database.** Neon Postgres, reached over https with the same wire
+protocol Neon's own serverless driver uses: queries POST to the account's
+SQL endpoint (`api.<region>.aws.neon.tech/sql`) with the connection string
+in a header — single queries as `{query, params}`, batches as one
+transaction in a single round trip. The adapter keeps the storage layer's
+shape (prepare → bind → all/first/run, plus batch) and translates the
+placeholders, so page and route code is database-agnostic; `run()` maps
+Postgres's `RETURNING` to the old `meta.last_row_id`, and `rowCount`
+backs the change counts. Attachment bytes ride the JSON protocol as
+base64 text and are decoded back to exact bytes on download. The schema
+bootstrap is idempotent and batched into one round trip per fresh
+isolate — tables via `CREATE ... IF NOT EXISTS`, columns via DO-blocks
+that swallow the duplicate-column case, so a first hit and a millionth
+hit run the same code.
 
 **Previews.** Both the compose-page preview and the `/sent` history preview
 use an iframe with an empty `sandbox` attribute — scripts, forms and
@@ -662,28 +688,37 @@ no script block: its auto-submit is one inline `onchange` attribute.
   without a database, no domains can be configured and sending is disabled.
   Adding a domain here only puts it on Outbox's list: Resend still has to
   verify it (their dashboard), otherwise you get Resend's 403.
-- The CSV export is the D1 archive, not a copy of the original mail:
+- The CSV export is the database's send history, not a copy of the
+  original mail:
   bodies are single-part (only the HTML part when both were sent), so the
   file isn't re-importable *as email* — but it does round-trip into the
   archive through *Import CSV*, which restores the rows without re-sending
   anything. The whole table ships in one response, so a very large history
-  could hit D1's response-size cap; imports are capped the same way at
+  could hit response-size limits on very large archives; imports are
+  capped the same way at
   25 MB per file — split larger exports before bringing them back.
 - Attachments are capped at 10 files, 1.5 MB each and 25 MB decoded per
-  message — the per-file ceiling is what D1 stores in one row, the total
+  message — the per-file ceiling predates the Neon switch and is kept for
+  parity, the total
   Resend's 40 MB payload after base64. Files live in the database only:
   the CSV export keeps its 14 columns and carries no attachment contents,
   so an export/import round-trip restores the history but not the files.
   Every extension is accepted, but types on Resend's sending blocklist
   (`.js` among them) travel as a zip with the original inside — the
   substitution is reported in the response and on `/sent`, not optional.
+- **Moving from a 0.13.x build (Cloudflare D1):** export the archive on
+  the old build (*Export CSV* on `/sent`), deploy 0.14.0 with `NEON_KEY`,
+  and import the file (*Import CSV*) — the history restores without
+  re-sending, and the id sequence is re-synced so new sends continue
+  after the imported ids. Attachments do not ride the CSV (as before) —
+  their download links point at the old database and go away with it.
 - Import accepts only Outbox's own export format — the same 14 column
   names, header row required. Migrations from other tools mean reworking
   the file into that shape first.
 - `/usage` shows the **100 most recent** sends Resend has on record; older
   history is not included (the page says so when it applies). Each page
   view costs one Resend API read, which counts against their rate limits.
-- D1 publishes no size API, so the storage figure on `/usage` is the
+- The storage figure on `/usage` is the
   Worker's own measurement — the real file size when `PRAGMA page_count`
   and `page_size` answer, an estimate of attachment bytes plus a per-row
   text allowance otherwise. The default cap is the Workers Paid limit of
@@ -698,13 +733,13 @@ no script block: its auto-submit is one inline `onchange` attribute.
 - When both `text` and `html` are sent, only the HTML part is archived.
 - At most 50 recipients per send — To, CC and BCC counted together.
 - Resend's free plan allows 100 emails/day; the "Last 24 hours" card on
-  `/usage` is the number to watch. D1 free-tier row limits are far above
-  personal-mail volume.
+  `/usage` is the number to watch. Neon's free plan stores 0.5 GB — the
+  storage meter on `/usage` is the line to watch as the archive grows.
 - Automation needs the `* * * * *` cron trigger: without it, schedules
   sit idle forever (the page says nothing about the trigger — check
   Settings → Trigger events if nothing fires). A tick checks every
-  active schedule, so each minute costs one small D1 read even when
-  nothing is due. If the Worker misses the whole scheduled day (deploy
+  active schedule, so each minute costs one small database read even
+  when nothing is due. If the Worker misses the whole scheduled day (deploy
   downtime), that occurrence is skipped, not queued; a schedule can
   also fire late the same day if the Worker returns before midnight in
   its own zone. Interval schedules behave the same way one slot later:
@@ -724,11 +759,10 @@ no script block: its auto-submit is one inline `onchange` attribute.
 - Deleting a mailing list is refused while a schedule targets it; a
   schedule whose list is somehow gone (row deleted out-of-band) fails
   its runs with "Mailing list is empty" until retargeted or deleted.
-- History, stats and the domain list reflect one database per environment:
-  `wrangler dev` writes to the local D1 copy, production to the remote one.
-  Sends made in dev do not appear in the deployed `/sent` (they still show
-  in `/usage`, since that reads from Resend), and domain edits made in dev
-  don't reach the deployed list.
+- With `NEON_KEY` set the same way in both places, `wrangler dev` and the
+  deployed Worker share ONE database — dev sends appear in production
+  `/sent` and vice versa. If you want them separate, give the dev Worker
+  its own Neon project (its own connection string, its own secret).
 - Dark mode is a per-browser preference (localStorage): it does not sync
   between devices, and with JavaScript disabled the pages stay light. The
   system color-scheme preference is never auto-detected, so a dark-mode OS
