@@ -241,48 +241,141 @@ function processNeonResult(raw) {
   };
 }
 
-function neonDb(connStr) {
-  let endpoint = null;
+const NEON_KEY_HELP =
+  "\n\nCheck the NEON_KEY secret. It must be the full Postgres connection " +
+  "string from the Neon dashboard — it looks like " +
+  "postgresql://user:password@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require. " +
+  "A Neon API key (napi_…) or a host alone is not enough: the string carries " +
+  "the endpoint, the credentials AND the database. If yours names no " +
+  "database, set the NEON_DATABASE variable to it (Neon's default is neondb). " +
+  "Copy it again from Neon: Project → Dashboard → Connection string.";
+
+function neonDb(env) {
+  const raw = String(env.NEON_KEY || "").trim();
+  if (!/^postgres(ql)?:\/\//i.test(raw)) {
+    // Not a connection string at all — an API key, a bare host, anything
+    // else. Fail with a message that says exactly what belongs here
+    // instead of a cryptic exception.
+    return {
+      kind: "neon",
+      invalid: "NEON_KEY is not a Postgres connection string — it must be the full connection string from the Neon dashboard (postgresql://user:password@ep-xxxx…/neondb?sslmode=require)." + NEON_KEY_HELP,
+      prepare(sql) {
+        const boom = async () => { throw new Error(this.invalid); };
+        return { all: boom, first: boom, run: boom, bind: () => ({ all: boom, first: boom, run: boom }) };
+      },
+      async batch() { throw new Error(this.invalid); },
+    };
+  }
+
+  let connStr = raw;
+  let u = null;
   try {
-    const u = new URL(connStr);
-    // Same endpoint rule as the official driver: swap the first label of
-    // the host for "api." (ep-x.us-east-2.aws.neon.tech →
-    // api.us-east-2.aws.neon.tech). Plain IPs and dot-less hosts — local
-    // test bridges — keep their host, port included.
+    u = new URL(raw);
+  } catch {}
+  // NEON_DATABASE (optional): the database name — used when the
+  // connection string carries none. Neon's default database is "neondb".
+  if (u && (!u.pathname || u.pathname === "/")) {
+    const db = String(env.NEON_DATABASE || "").trim() || "neondb";
+    u.pathname = "/" + db;
+    connStr = u.toString();
+  }
+
+  // SQL endpoint candidates, most-preferred first. The official driver
+  // swaps the first label of the host for "api."
+  // (ep-x.us-east-2.aws.neon.tech → api.us-east-2.aws.neon.tech); the
+  // unswapped host serves the same /sql route on older setups, so it is
+  // the fallback. Plain IPs and dot-less hosts — local test bridges —
+  // keep their host, port included.
+  const candidates = [];
+  if (u) {
     const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(u.hostname);
-    const host = isIp || u.hostname.indexOf(".") === -1
-      ? u.hostname
-      : u.hostname.replace(/^[^.]+\./, "api.");
-    endpoint = "https://" + host + (u.port ? ":" + u.port : "") + "/sql";
-  } catch {
-    endpoint = null;
+    const withPort = (h) => "https://" + h + (u.port ? ":" + u.port : "") + "/sql";
+    if (isIp || u.hostname.indexOf(".") === -1) {
+      candidates.push(withPort(u.hostname));
+    } else {
+      candidates.push(withPort(u.hostname.replace(/^[^.]+\./, "api.")));
+      candidates.push(withPort(u.hostname));
+    }
+  }
+
+  // The endpoint that actually answered — resolved on the first
+  // successful query, then reused so later requests take one path.
+  let liveEndpoint = null;
+
+  async function postOne(endpoint, payload) {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Neon-Connection-String": connStr,
+        "Neon-Array-Mode": "true",
+        "Neon-Raw-Text-Output": "true",
+      },
+      body: JSON.stringify(payload),
+    });
+    return res;
   }
 
   async function postSQL(payload) {
-    if (!endpoint) {
-      throw new Error("NEON_KEY is not a valid Postgres connection string.");
+    if (!candidates.length) {
+      throw new Error("NEON_KEY could not be parsed as a URL." + NEON_KEY_HELP);
     }
-    let res;
-    try {
-      res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Neon-Connection-String": connStr,
-          "Neon-Array-Mode": "true",
-          "Neon-Raw-Text-Output": "true",
-        },
-        body: JSON.stringify(payload),
-      });
-    } catch (err) {
-      throw new Error("Could not reach the Neon SQL endpoint: " + err.message);
+    if (liveEndpoint) {
+      // A network error against the live endpoint clears it so the next
+      // call re-probes every candidate (a 400 stays: the endpoint answered,
+      // the query itself failed).
+      try {
+        return await readOk(await postOne(liveEndpoint, payload));
+      } catch (err) {
+        if (err && err.sqlError) throw err;
+        liveEndpoint = null;
+        throw err;
+      }
     }
+    const problems = [];
+    for (const endpoint of candidates) {
+      let res;
+      try {
+        res = await postOne(endpoint, payload);
+      } catch (err) {
+        problems.push(endpoint + " — " + err.message);
+        continue;
+      }
+      if (res.ok) {
+        liveEndpoint = endpoint;
+        return await readOk(res);
+      }
+      // 400/401/403 means the endpoint processed the request — the
+      // failure is in the SQL or the credentials, and no other candidate
+      // will change that; report it verbatim. Other statuses (404s,
+      // gateway errors) look like routing problems, so the next
+      // candidate gets a turn.
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        const data = await res.json().catch(() => ({}));
+        const message =
+          (data && (data.message || data.error)) ||
+            "the Neon SQL endpoint returned HTTP " + res.status + ".";
+        throw new Error(
+          "Neon answered from " + endpoint + " with: " + message + NEON_KEY_HELP
+        );
+      }
+      problems.push(endpoint + " — HTTP " + res.status);
+    }
+    throw new Error(
+      "Could not reach any Neon SQL endpoint — tried: " +
+        problems.join("; ") + "." + NEON_KEY_HELP
+    );
+  }
+
+  async function readOk(res) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(
+      const err = new Error(
         (data && (data.message || data.error)) ||
-          "The Neon SQL endpoint returned HTTP " + res.status + "."
+          "the Neon SQL endpoint returned HTTP " + res.status + "." + NEON_KEY_HELP
       );
+      err.sqlError = true;
+      throw err;
     }
     return data;
   }
@@ -345,7 +438,23 @@ function neonDb(connStr) {
 // the app behaves exactly like it did without a D1 binding — every page
 // explains what is missing instead of dead-ending.
 function ensureDb(env) {
-  if (env.NEON_KEY && !env.DB) env.DB = neonDb(env.NEON_KEY);
+  if (env.NEON_KEY && !env.DB) env.DB = neonDb(env);
+}
+
+// Anything that escapes a route lands here as a plain, readable page
+// instead of "Error 1101". Database trouble gets the NEON_KEY guidance
+// attached; everything else shows the raw message.
+function unexpectedErrorPage(err) {
+  const msg = String((err && err.message) || err || "unknown error");
+  const dbish = /neon|postgres|database|sql|neon_key/i.test(msg);
+  const body =
+    "Outbox could not complete this request.\n\n" + msg +
+    (dbish ? NEON_KEY_HELP : "") +
+    "\n\nIf this keeps happening, check the Worker logs for the full exception.";
+  return new Response(body, {
+    status: 500,
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
 }
 
 function json(data, status = 200) {
@@ -685,7 +794,19 @@ export default {
 
   async fetch(request, env, ctx) {
     ensureDb(env);
-    const url = new URL(request.url);
+    try {
+      return await handleRequest(request, env, ctx);
+    } catch (err) {
+      return unexpectedErrorPage(err);
+    }
+  },
+};
+
+// The full route dispatcher, kept separate so the exported fetch can turn
+// any uncaught exception into a readable page — an unhandled throw would
+// otherwise surface as Cloudflare's "Error 1101" with nothing to go on.
+async function handleRequest(request, env, ctx) {
+  const url = new URL(request.url);
     const showLogout = !!env.PASSWORD;
     // Secure only over https: browsers refuse to STORE a Secure cookie on
     // a plain-HTTP origin (wrangler dev, http previews), so a correct
@@ -1644,9 +1765,8 @@ export default {
       return handleSend(request, env);
     }
 
-    return new Response("Not found", { status: 404 });
-  },
-};
+  return new Response("Not found", { status: 404 });
+}
 
 // --- Sending + automatic DB write ---------------------------------------
 async function handleSend(request, env) {
