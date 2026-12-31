@@ -38,6 +38,20 @@ create a project, and copy the Postgres connection string it shows —
 That string **is** the database credential, and it goes into the Worker as
 the `NEON_KEY` secret — set exactly like `RESEND_KEY`.
 
+Two things it is **not**: the Neon *API key* (`napi_…`, from the Neon
+account settings) and a bare host. Neither carries the endpoint, the
+credentials and the database name, so neither can open the database. And
+if the connection string you copied names no database (no `/neondb` part),
+set the optional **`NEON_DATABASE`** variable to the database name — Neon's
+default is `neondb` — and the Worker completes the string itself.
+
+If the database is ever unreachable or a secret is misconfigured, the
+Worker answers with a plain-text page carrying the exact error — which
+endpoint it tried, what Neon replied, what to check — never Cloudflare's
+bare "Error 1101". Re-copy the connection string from Neon
+(Project → Dashboard → Connection string) if the guidance points at
+`NEON_KEY`.
+
 Paste `_worker.js` into the Worker editor in the Cloudflare dashboard:
 create a Worker, replace the boilerplate with the file's contents, then
 open Settings → Variables and Secrets and add **`NEON_KEY`** as a *Secret*
@@ -76,6 +90,10 @@ npx wrangler secret put RESEND_KEY
 npx wrangler secret put PASSWORD    # optional
 npx wrangler deploy
 ```
+
+`NEON_DATABASE` (optional, a plain Variable is fine) is the only other
+database knob: the Neon database name — `neondb` unless you created
+another one — used when the connection string carries no database part.
 
 `npx wrangler secret put` prompts for the value; paste the connection
 string from the Neon dashboard. If you set the Worker up in the dashboard
@@ -183,11 +201,11 @@ again adds to the list instead of replacing it, so files gathered across
 several picks all ride along. Each file shows its name and size with a
 Remove button, duplicates of files already listed are skipped, and a file
 that breaks a cap is refused on the spot with the reason — the caps are 10
-files per message, 1.5 MB per file (a ceiling inherited from the older
-D1 storage, kept for parity — Postgres has no such row limit) and 25 MB of
-files per message (Resend's ceiling is 40
-MB after base64 encoding, and base64 inflates by a third, so 25 MB raw
-stays under it). Sent files are stored with the message in the database
+files per message, 10 MB per file and 25 MB of files per message. Postgres
+on Neon has no practical per-row size limit (large values spill to TOAST),
+so the caps follow Resend instead: its ceiling is 40 MB per message after
+base64 encoding, and base64 inflates by a third, so 25 MB raw stays safely
+under it. Sent files are stored with the message in the database
 and appear
 on `/sent` with a download link each.
 
@@ -238,7 +256,7 @@ curl -X POST https://outbox.<username>.workers.dev/send \
                        "content":"JVBERi0xLjcK..."}]}'
 ```
 
-The same three caps apply — 10 files, 1.5 MB per file, 25 MB decoded in
+The same three caps apply — 10 files, 10 MB per file, 25 MB decoded in
 total — and a send that breaks one is refused before anything is stored.
 Any file extension is accepted; extensions on Resend's sending blocklist
 (`.js` and the rest) are wrapped in a zip automatically, exactly as the
@@ -376,7 +394,7 @@ is passed through — a 401 means a bad key, a 403 usually means the domain
 isn't verified in Resend yet.
 
 **Attachments.** Files are capped and validated before anything is
-written — 10 per message, 1.5 MB per file, 25 MB decoded in total — then
+written — 10 per message, 10 MB per file, 25 MB decoded in total — then
 stored in the `attachments` table beside the message row (filename,
 content type, size, the bytes as a BLOB, the pre-zip name when one was
 wrapped, indexed by email) in batches of 50 through `DB.batch`, and
@@ -624,7 +642,7 @@ no script block: its auto-submit is one inline `onchange` attribute.
     the size limit. Type `500 MB` into **Size limit** and save — the
     percentage jumps and the free space shrinks; a bare number counts as
     MB; clearing the field restores the 10 GB default. Try adding a file
-    over 1.5 MB: refused at pick time with the reason.
+    over 10 MB: refused at pick time with the reason.
 18. Attach a `.js` file: the list marks it "will be sent as .zip"; send —
     the confirmation names it as zipped, the email carries `name.js.zip`,
     and `/sent` shows the download link with "contains name.js" beside it.
@@ -697,7 +715,7 @@ no script block: its auto-submit is one inline `onchange` attribute.
   could hit response-size limits on very large archives; imports are
   capped the same way at
   25 MB per file — split larger exports before bringing them back.
-- Attachments are capped at 10 files, 1.5 MB each and 25 MB decoded per
+- Attachments are capped at 10 files, 10 MB each and 25 MB decoded per
   message — the per-file ceiling predates the Neon switch and is kept for
   parity, the total
   Resend's 40 MB payload after base64. Files live in the database only:
@@ -722,7 +740,7 @@ no script block: its auto-submit is one inline `onchange` attribute.
   Worker's own measurement — the real file size when `PRAGMA page_count`
   and `page_size` answer, an estimate of attachment bytes plus a per-row
   text allowance otherwise. The default cap is the Workers Paid limit of
-  10 GB; on the Free plan (500 MB) set **Size limit** on the Usage tab,
+  10 GB; on Neon's free plan (0.5 GB) set **Size limit** on the Usage tab,
   or the percentage reads far lower than reality.
 - "Rejected (worker log)" only counts failures *this worker* saw. If the
   same key is used by other apps, their sends appear in the Resend numbers
