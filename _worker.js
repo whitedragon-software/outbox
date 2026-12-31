@@ -4,14 +4,15 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DOMAIN_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const MAX_RECIPIENTS = 50;
 
-// Attachments (0.12.0): stored in D1 with the attempt, sent via Resend in
-// the same request. 2 MB is D1's hard per-row/BLOB cap, so a single file
-// stays well under it; Resend allows 40 MB per message after base64
-// encoding, and base64 adds a third, so the raw total stops at 25 MB.
+// Attachments (0.12.0): stored with the attempt, sent via Resend in the
+// same request. On Postgres (Neon) there is no practical per-row size
+// limit — large values spill to TOAST — so the caps follow Resend
+// instead: 40 MB per message after base64 encoding, and base64 adds a
+// third, so 25 MB of raw files stays safely under it.
 const MAX_ATTACHMENTS = 10;
-const MAX_ATTACHMENT_BYTES = 1572864;                  // 1.5 MB per file
+const MAX_ATTACHMENT_BYTES = 10485760;                 // 10 MB per file
 const MAX_ATTACHMENTS_TOTAL = 26214400;                // 25 MB raw per message
-const DEFAULT_DB_CAP_BYTES = 10 * 1024 * 1024 * 1024;  // D1 cap, Workers Paid (Free: 500 MB)
+const DEFAULT_DB_CAP_BYTES = 10 * 1024 * 1024 * 1024;  // 10 GB (Neon paid plans; the free tier stores 0.5 GB)
 
 // Every file extension Outbox accepts: all of them. There is no allowlist
 // or denylist of our own. What the code below handles is the blocklist
@@ -763,7 +764,7 @@ async function ensureSchema(env) {
   schemaReady = true;
 }
 
-// The effective sending-domain list, the default first. Read from D1 in a
+// The effective sending-domain list, the default first. Read from the
 // single query; empty until domains are added at /domains. Without a DB
 // binding there are no domains (the /domains page says so).
 async function getDomains(env) {
@@ -891,7 +892,7 @@ async function handleRequest(request, env, ctx) {
         const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
         const content =
           '<div class="page-head"><h1>New message</h1>' +
-          '<p class="sub">Delivered via Resend</p></div>' +
+          '<p class="sub">Delivered via Resend · stored on Neon</p></div>' +
           '<div class="card">' +
           '<div class="warn">No sending domains are configured yet.</div>' +
           '<p class="muted">Add your first domain to start sending.</p>' +
@@ -1109,7 +1110,7 @@ async function handleRequest(request, env, ctx) {
       });
     }
 
-    // Usage dashboard — reads live from Resend (with D1 as fallback)
+    // Usage dashboard — reads live from Resend (with the local DB as fallback)
     if (request.method === "GET" && url.pathname === "/usage") {
       const denied = await requirePage(request, env, url);
       if (denied) return denied;
@@ -1128,7 +1129,7 @@ async function handleRequest(request, env, ctx) {
       let domains;
 
       if (resend.ok) {
-        // Reconciliation back-fills D1 in the background so the page
+        // Reconciliation back-fills the database in the background so the page
         // renders as soon as Resend answers, instead of waiting on a
         // chain of database writes. Without a waitUntil-capable context
         // (tests, exotic runtimes) it runs inline as before.
@@ -1142,13 +1143,13 @@ async function handleRequest(request, env, ctx) {
         stats = resend.stats;
         stats.cards.push({ num: settled[1], lbl: "Rejected (worker log)", bad: true });
       } else {
-        stats = env.DB ? await getD1Stats(env) : emptyStats();
+        stats = env.DB ? await getLocalStats(env) : emptyStats();
         stats.warning =
           "Could not read from Resend (" + resend.error + ") — showing local database stats instead.";
         domains = await getDomains(env);
       }
 
-      // The storage meter reads D1 directly; Resend being unreachable
+      // The storage meter reads the database directly; Resend being unreachable
       // doesn't affect it, and no database means no card at all.
       const storage = env.DB ? await getStorageInfo(env) : null;
 
@@ -1870,7 +1871,7 @@ async function handleSend(request, env) {
   }
 
   // Attachment caps: enforced before anything is stored or sent. The
-  // per-file limit keeps every row under D1's 2 MB hard cap; the total
+  // per-file limit was set for parity with the old row-capped storage; the total
   // keeps the base64 payload under Resend's 40 MB message limit.
   if (files.length > MAX_ATTACHMENTS) {
     return json(
@@ -2047,7 +2048,7 @@ async function storeAttachments(env, rowId, files) {
   }
 }
 
-// Writes the message into D1 and returns the new row's id, so the
+// Writes the message into the database and returns the new row's id, so the
 // attachments can be linked to it. Returns null (without throwing) if the
 // database is unavailable, so a logging problem never breaks the send.
 // source names what sent the message ("compose", "api", "automation");
@@ -2676,7 +2677,7 @@ async function getResendStats(env) {
   };
 }
 
-// Back-fills D1 with emails Resend knows about that the worker never logged,
+// Back-fills the database with emails Resend knows about that the worker never logged,
 // and refreshes stored delivery statuses. Best-effort: never throws.
 async function reconcileFromResend(env, list) {
   if (!env.DB || !Array.isArray(list)) return;
@@ -2767,8 +2768,8 @@ async function countRejected(env) {
   }
 }
 
-// --- D1 fallback stats (used only if Resend is unreachable) -------------
-async function getD1Stats(env) {
+// --- Local-DB fallback stats (used only if Resend is unreachable) --------
+async function getLocalStats(env) {
   const scalar = async (sql, args) => {
     try {
       const r = await env.DB.prepare(sql).bind(...(args || [])).first();
@@ -2921,11 +2922,10 @@ async function syncDeliveryStatuses(env) {
 }
 
 // --- Database storage (the /usage meter) ---------------------------------
-// D1 does not expose a database's on-disk size to the Worker, so "used" is
-// computed from the data itself: attachment bytes plus an estimate of the
-// message rows (column lengths plus a per-row overhead allowance). When D1
-// answers the page_count/page_size pragmas — not in its supported PRAGMA
-// list, so this can quietly fail — the real file size is shown instead.
+// On Postgres (Neon) the real on-disk size comes from
+// pg_database_size(current_database()), read in the same batch as the
+// attachment total and the message-row estimate; the estimate remains the
+// fallback when the size query is unavailable.
 // The cap the meter divides by is the limit saved on the Usage page
 // (settings table); until one is saved the Workers Paid maximum is assumed.
 
@@ -2945,7 +2945,7 @@ function parseCapInput(raw) {
   mb = Math.round(mb);
   if (mb < 1) return { error: "The limit must be at least 1 MB." };
   if (mb > 10240) {
-    return { error: "D1 caps a single database at 10 GB — the limit cannot be set higher." };
+    return { error: "The size limit cannot be set higher than 10 GB." };
   }
   return { mb: mb };
 }
@@ -3151,7 +3151,7 @@ function nextRunText(a) {
 
 // Sends one automation's message to its audience: mailing list members or
 // custom addresses, in batches of 50 (Resend's per-message recipient
-// cap). Every batch is sent through Resend and logged in D1 with
+// cap). Every batch is sent through Resend and logged in the database with
 // source = "automation", so /sent shows them like any other message.
 // Returns { ok, sent, failed, error } — never throws.
 async function runAutomation(env, a) {
@@ -3715,7 +3715,7 @@ function renderShell(o) {
   const footDomains = (o.domains || [])
     .map(function (d) { return '<div class="foot-domain">' + escapeHtml(d) + "</div>"; })
     .join("");
-  const foot = '<div class="side-foot">' + footDomains + "delivered via Resend</div>";
+  const foot = '<div class="side-foot">' + footDomains + "delivered via Resend · stored on Neon</div>";
   const logout = o.showLogout
     ? '<a class="logout-btn" href="/logout">' +
       ICON_LOGOUT + '<span class="btn-label">Log out</span></a>'
@@ -3854,7 +3854,7 @@ function renderPage(domains, token, showLogout) {
   const content = `
 <div class="page-head">
   <h1>New message</h1>
-  <p class="sub">Delivered via Resend</p>
+  <p class="sub">Delivered via Resend · stored on Neon</p>
 </div>
 <div class="card">
   <form id="send-form">
@@ -3887,7 +3887,7 @@ function renderPage(domains, token, showLogout) {
       <label for="attachments" class="btn ghost small">Add files</label>
     </div>
     <ul id="attachment-list" class="attach-list" hidden></ul>
-    <div class="hint" id="attachment-hint">Optional — any file type accepted. Up to 10 files, 1.5 MB each, 25 MB total. Types email providers refuse (like .js or .exe) travel as a .zip with the original file inside. Archived with the message in your database and sent via Resend.</div>
+    <div class="hint" id="attachment-hint">Optional — any file type accepted. Up to 10 files, 10 MB each, 25 MB total. Types email providers refuse (like .js or .exe) travel as a .zip with the original file inside. Archived with the message in your database and sent via Resend.</div>
     <button id="submit-btn" type="submit" class="btn block">Send email</button>
   </form>
   <div class="status" id="status"></div>
@@ -3997,9 +3997,9 @@ function renderPage(domains, token, showLogout) {
   var attHint = document.getElementById("attachment-hint");
   var attList = document.getElementById("attachment-list");
   var ATT_MAX_FILES = 10;
-  var ATT_MAX_FILE = 1572864;  /* 1.5 MB — kept in sync with the server */
+  var ATT_MAX_FILE = 10485760;  /* 10 MB — kept in sync with the server */
   var ATT_MAX_TOTAL = 26214400; /* 25 MB */
-  var ATT_HINT = "Optional — up to 10 files, 1.5 MB each, 25 MB total. Archived with the message in your database and sent via Resend.";
+  var ATT_HINT = "Optional — up to 10 files, 10 MB each, 25 MB total. Archived with the message in your database and sent via Resend.";
   // A file input replaces its whole selection on every pick, which is why
   // a second pass used to cover the first. The list therefore lives in the
   // "picked" array instead: every change ADDS to it and then clears the
@@ -5229,11 +5229,11 @@ function renderUsagePage(stats, token, domains, showLogout, storage) {
     ? "Live from Resend"
     : "Local database stats (Resend was unreachable).";
 
-  // Storage meter: how much of the D1 database is still free. The used
-  // number is the real file size when D1 answers the introspection
-  // pragmas, otherwise the data estimate (attachments + message text).
-  // The limit it divides by is whatever was saved in the Size limit field
-  // below — stored in the settings table, not a variable.
+  // Storage meter: how much of the Neon database is still free. The used
+  // number is the real on-disk size from pg_database_size, otherwise the
+  // data estimate (attachments + message text). The limit it divides by
+  // is whatever was saved in the Size limit field below — stored in the
+  // settings table, not a variable.
   let storageCard = "";
   if (storage) {
     const used = storage.dbBytes !== null ? storage.dbBytes : storage.attachmentBytes + storage.textBytes;
@@ -5261,9 +5261,9 @@ function renderUsagePage(stats, token, domains, showLogout, storage) {
       (storage.capIsDefault ? "" : ' value="' + capMb + ' MB"') + ">" +
       '<button id="cap-btn" type="button" class="btn small">Save limit</button>' +
       "</div>" +
-      '<p class="muted">The limit your D1 database has: 500 MB on the Free plan, 10 GB on Workers Paid. ' +
-      'Accepts MB or GB ("500 MB", "10 GB"); a number alone is megabytes. Saving an empty field goes ' +
-      "back to the default (" + humanBytes(DEFAULT_DB_CAP_BYTES) + ").</p>" +
+      '<p class="muted">Set the limit to match your Neon plan — the free plan stores 0.5 GB, paid plans ' +
+      "more. Accepts MB or GB (\"500 MB\", \"10 GB\"); a number alone is megabytes. Saving an empty " +
+      "field goes back to the default (" + humanBytes(DEFAULT_DB_CAP_BYTES) + ").</p>" +
       '<div class="status" id="cap-status"></div>' +
       "</div>" +
       "</div>";
