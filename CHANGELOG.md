@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.14.0
+
+### Changed
+- **The database provider is Neon Postgres.** Outbox no longer uses
+  Cloudflare D1 at all — no binding, no `d1_databases` block, nothing to
+  create in the Cloudflare dashboard. Instead the Worker takes a
+  **`NEON_KEY`** secret: the Postgres connection string shown in the Neon
+  dashboard, set exactly like `RESEND_KEY` (`wrangler secret put NEON_KEY`,
+  or the dashboard's Variables and Secrets). Deploying to a fresh Worker is
+  now: create a Neon project → copy the connection string → set the secret
+  → paste the Worker. The schema builds itself in Neon on first use.
+- The Worker speaks to Neon over https with the same wire protocol Neon's
+  official serverless driver uses — queries POST to the account's SQL
+  endpoint (the connection host's first label swapped for `api.`), with
+  the connection string in a `Neon-Connection-String` header, single
+  queries as `{query, params}` and batches as `{queries: [...]}` that the
+  endpoint executes as one transaction in a single round trip. It is all
+  hand-rolled inside the same single file: no npm driver, no build step,
+  no dependencies.
+- The storage layer keeps its shape so no route or page changed: the
+  adapter still offers prepare → bind → all/first/run and batch, SQLite's
+  `?` placeholders are translated to Postgres `$n` on the way out
+  (string literals untouched), `run()` maps Postgres `RETURNING *` to the
+  old `meta.last_row_id` contract (working for tables without an id
+  column, like settings), and `rowCount` backs every change count. All
+  the SQL was translated to Postgres dialect: `GROUP_CONCAT(x, sep)` →
+  `string_agg`, `IFNULL` → `COALESCE`, `datetime('now')` defaults →
+  `to_char(now() AT TIME ZONE 'UTC', ...)` (created_at keeps the exact
+  same "YYYY-MM-DD HH:MM:SS" text format it has always had),
+  `date(created_at)` → `substr`, `INSERT OR IGNORE` → `ON CONFLICT DO
+  NOTHING`, and the per-day chart cutoffs are computed in JavaScript.
+- Attachment bytes ride the JSON protocol as **base64 text** (the wire
+  format carries no binary) and are decoded back to the exact original
+  bytes on download — `/sent` links and byte counts are unchanged.
+- The schema bootstrap is idempotent in Postgres terms and batched into
+  **one round trip per fresh isolate**: tables via `CREATE ... IF NOT
+  EXISTS`, column migrations via DO-blocks that swallow the
+  duplicate-column case. ids are `SERIAL` (JSON-encoded as numbers, like
+  D1's were), and importing a CSV re-syncs the id sequence
+  (`setval(pg_get_serial_sequence(...))`) so fresh sends continue after
+  imported ids instead of colliding.
+- The storage meter on `/usage` now reports the **real on-disk size**
+  via `pg_database_size(current_database())`, read in the same batched
+  round trip as the attachment total and the message-row estimate — the
+  old best-effort PRAGMAs are gone. The Size limit field works the same.
+- Duplicate detection (domain add, list add) matches Postgres's error
+  wording (`unique`/`duplicate`, case-insensitive) instead of SQLite's.
+
+### Fixed
+- Every `COUNT(*)` aggregation is cast to `::int` (and the storage sums
+  to `::bigint` with explicit `Number()` conversions): Postgres returns
+  int8 as JSON text, and the text `"0"` is truthy in JavaScript —
+  un-casted, every mailing-list deletion was refused and the member cap
+  miscounted. Found and verified against real PostgreSQL.
+
+### Removed
+- The D1 binding, `d1_databases` config, and PRAGMA-based storage
+  sizing.
+
+### Verified
+- The whole integration suite (100 checks — pages, sends, zip-wrapped
+  attachments of every type, search, CSV export/import round-trip,
+  mailing lists, calendar + interval schedules, the cron engine's
+  exactly-once claim, login and sessions) runs the 0.14.0 Worker end to
+  end against **real PostgreSQL** — PGlite, the actual Postgres engine
+  compiled to WASM — behind a local bridge that speaks the Neon wire
+  protocol byte-for-byte, through the Worker's own adapter. The 0.13.1
+  build still passes its 99 checks unchanged.
+
 ## 0.13.1
 
 ### Added
