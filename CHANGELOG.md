@@ -49,6 +49,29 @@
   wording (`unique`/`duplicate`, case-insensitive) instead of SQLite's.
 
 ### Fixed
+- **A misconfigured database crashed the deployed Worker with Cloudflare
+  "Error 1101" and nothing to go on.** Every uncaught exception now lands
+  in a plain-text page carrying the actual message — database trouble
+  adds the full NEON_KEY guidance (what a valid key looks like, where to
+  copy it), everything else shows the raw error. A broken secret is now
+  a readable instruction on the page itself, not a blank 1101.
+- `NEON_KEY` is validated before the first query: anything that is not a
+  Postgres connection string — a Neon API key (`napi_…`), a bare host —
+  is rejected immediately with a message showing exactly what to paste
+  (`postgresql://user:password@ep-xxxx…/neondb?sslmode=require`),
+  instead of a cryptic parse failure deep in the adapter.
+- The Neon SQL endpoint now resolves with a fallback: the api.-swapped
+  host (the current official-driver form) is tried first and, when it
+  does not answer at all (DNS or network failures, 404s, gateway
+  errors), the same request goes to the unswapped endpoint host; the
+  form that answers is remembered for the isolate's lifetime. Real
+  answers from a live endpoint — SQL errors (400) and auth failures
+  (401/403) — are reported verbatim, since no other endpoint would
+  change those.
+- New optional variable **`NEON_DATABASE`**: the Neon database name
+  (`neondb` by default), used when the connection string carries no
+  database part — the Worker completes the string the wire protocol
+  authenticates with. Set it as a plain Variable; it is not a secret.
 - Every `COUNT(*)` aggregation is cast to `::int` (and the storage sums
   to `::bigint` with explicit `Number()` conversions): Postgres returns
   int8 as JSON text, and the text `"0"` is truthy in JavaScript —
