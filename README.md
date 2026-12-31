@@ -3,7 +3,8 @@
 A single-file Cloudflare Worker that sends email through Resend from your own
 domains: a compose form (To, CC and BCC) with live HTML preview and file
 attachments of any type, a complete send history in Neon Postgres with
-rendered previews
+rendered previews, receiving — incoming mail for your domains lands in an
+inbox and replies stay in the same thread —
 and downloadable attachments, whole-archive search, one-click CSV export and
 import, an Automation tab — mailing lists plus scheduled sends ("every
 Wednesday at 09:00, my timezone", or "every 6 hours" on a custom
@@ -164,6 +165,12 @@ browsers where cookies get wiped.
 | `/attachments/:id` | Download one archived attachment (the links on `/sent`). |
 | `POST /usage/sync` | Refresh delivery details for the 25 most recent sends. |
 | `POST /usage/cap` | Set the database size limit shown on `/usage`: `{"cap":"500 MB"}` — `""` restores the default. |
+| `GET /inbox` | The Inbox page; `?thread=<id>` opens one conversation. |
+| `GET /inbox/unread` | `{unread: n}` for the sidebar badge. |
+| `POST /inbox/reply` | Reply within a thread: `{"thread":id,"name":"Your name","body":"…"}` — threading headers set, signature appended. |
+| `POST /inbox/remove` | Delete a whole thread: `{"thread":id}`. |
+| `POST /settings/signature` | Save the signature template (`""` restores the default). |
+| `email()` handler | Not an HTTP route — Cloudflare Email Routing invokes it for every inbound message. |
 | `POST /domains/add` | Add a sending domain: `{"domain":"example.com"}`. |
 | `POST /domains/remove` | Remove one — the last remaining domain is refused. |
 | `POST /domains/default` | Mark a domain as the default. |
@@ -382,6 +389,46 @@ round-trip, so old exports still import cleanly.
 
 ---
 
+## Receiving (new in 0.15.0)
+
+Outbox takes incoming mail for your domains and threads it for replying.
+
+**One-time setup** — in the Cloudflare dashboard, open the domain →
+**Email → Email Routing** → enable it (Cloudflare adds the MX and SPF
+records), then in **Routing rules** set the **catch-all** rule to
+*Send to Worker* and pick the outbox Worker. From then on, every message
+addressed to **any address at that domain** — `support@`, `hi@`,
+`yourname@`, whatever — is delivered to the Worker, parsed, and stored in
+the inbox. Mail addressed to domains that are not in your Domains list is
+bounced. If the Worker is down when mail arrives, Email Routing queues and
+retries it, so nothing is silently lost.
+
+**The inbox.** The sidebar's Inbox link shows an unread counter on every
+page. The thread list groups messages into conversations — sender,
+subject, snippet, which mailbox received it, how many replies, when it
+last moved. Opening a thread marks it read and shows the whole
+conversation in order: plain text as text, HTML mail in a sandboxed
+frame. Delete removes the whole conversation.
+
+**Replying stays in the thread — twice over.** The reply form answers as
+the mailbox that received the mail (the From is fixed: you reply as
+`support@your-domain` when that is what they wrote to), with a name field
+that is remembered for next time. The reply carries real threading
+headers — `In-Reply-To` points at the newest message of the conversation
+and `References` carries the full chain — so the other side's mail client
+threads it, and when they answer, their answer joins the same thread here
+too. The inbox view shows the whole exchange in one place, our replies
+marked apart from their messages.
+
+**Signatures.** Every outgoing message gets a signature appended
+automatically. The default is two lines — your name and address, then
+"Sent from outbox" linking to the project's GitHub page — rendered as a
+real hyperlink in HTML mail. The compose page has a Signature editor
+below the attachment picker: change the template, use `{name}` and
+`{email}` placeholders (filled from the From fields at send time) and
+`[text](url)` for links. An empty template restores the default. Replies
+use the same signature; scheduled automation sends deliberately do not.
+
 ## How it works
 
 **Sending.** Input is validated (recipients — To, CC and BCC under the same
@@ -498,6 +545,17 @@ so saving never fires an immediate send. Validation on add/update
 mirrors the compose rules: recipient format and caps, sender domain
 against the stored list, Reply-To format, weekday 0–6, month-day 1–28,
 `HH:MM` 24-hour time, and the timezone checked through `Intl` itself.
+
+**Receiving.** The Worker exports an `email()` handler that Cloudflare
+Email Routing invokes for every inbound message. The raw MIME arrives as
+a stream, is parsed by postal-mime (vendored into the file, wrapped in
+its own scope so its helpers cannot collide with the Worker's), and the
+message — sender, mailbox, subject, text and HTML bodies, and the
+threading headers — lands in the `inbox` table. The thread root is
+resolved from `In-Reply-To` and the `References` chain before the insert,
+so an answer to an answer joins its conversation automatically. Inbound
+threads are read-marked when opened, and the sidebar badge counts
+unopened conversations.
 
 **Database.** Neon Postgres, reached over https with the same wire
 protocol Neon's own serverless driver uses: queries POST to the account's
@@ -674,7 +732,15 @@ no script block: its auto-submit is one inline `onchange` attribute.
     a monthly one on day 15 — the summaries read "Monthly on day 15 at
     ..." and each row keeps its own next-run line. Deleting the list a
     schedule targets is refused with a count of the schedules involved.
-24. Set one more schedule as **Custom interval** — say every 2 hours. The
+24. From a personal address, email `anything@your-domain.com`. The sidebar
+    Inbox badge ticks up; the thread list shows the message with an unread
+    pill; opening it shows the body and marks it read.
+25. Reply from the thread — the form answers as the receiving mailbox, the
+    signature rides along, and the reply appears in the same conversation.
+    Answer from your personal mail client — the follow-up joins the same
+    thread (the threading headers do the grouping). Delete the thread when
+    done testing.
+26. Set one more schedule as **Custom interval** — say every 2 hours. The
     form swaps the weekday/time/timezone fields for a length + unit pair;
     the row reads "Every 2 hours (custom interval)" with a next-run line
     exactly one interval after you saved, and nothing fires immediately.
@@ -724,7 +790,13 @@ no script block: its auto-submit is one inline `onchange` attribute.
   Every extension is accepted, but types on Resend's sending blocklist
   (`.js` among them) travel as a zip with the original inside — the
   substitution is reported in the response and on `/sent`, not optional.
-- **Moving from a 0.13.x build (Cloudflare D1):** export the archive on
+- Inbound attachments are not stored yet: the parsed body (text and HTML)
+  is kept, the attachments ride through parsing but are not archived, and
+  download links do not exist for received mail.
+- Receiving needs Cloudflare Email Routing on the domain — the domain's
+  DNS must be on Cloudflare and its MX records point there. Domains you
+  only verified in Resend (DNS elsewhere) cannot receive this way.
+- **Moving from a 0.13.x build (Cloudflare D1): export the archive on
   the old build (*Export CSV* on `/sent`), deploy 0.14.0 with `NEON_KEY`,
   and import the file (*Import CSV*) — the history restores without
   re-sending, and the id sequence is re-synced so new sends continue
