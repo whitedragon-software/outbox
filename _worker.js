@@ -702,6 +702,24 @@ const PG_SCHEMA_STATEMENTS = [
     "UNIQUE (list_id, email)" +
     ")",
   "CREATE INDEX IF NOT EXISTS idx_list_members_list ON list_members (list_id)",
+  "CREATE TABLE IF NOT EXISTS inbox (" +
+    "id SERIAL PRIMARY KEY, " +
+    "direction TEXT NOT NULL DEFAULT 'in', " +
+    "from_address TEXT NOT NULL, " +
+    "from_name TEXT, " +
+    "to_address TEXT NOT NULL, " +
+    "subject TEXT NOT NULL DEFAULT '', " +
+    "body TEXT NOT NULL DEFAULT '', " +
+    "html_body TEXT, " +
+    "message_id TEXT, " +
+    "in_reply_to TEXT, " +
+    "references_hdr TEXT, " +
+    "thread_root INTEGER, " +
+    "read INTEGER NOT NULL DEFAULT 0, " +
+    "resend_id TEXT, " +
+    "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
+    ")",
+  "CREATE INDEX IF NOT EXISTS idx_inbox_thread ON inbox (thread_root)",
   "CREATE TABLE IF NOT EXISTS automations (" +
     "id SERIAL PRIMARY KEY, " +
     "name TEXT NOT NULL, " +
@@ -791,6 +809,22 @@ export default {
   async scheduled(event, env, ctx) {
     ensureDb(env);
     await runDueAutomations(env);
+  },
+
+  // Cloudflare Email Routing delivers inbound mail here. Messages
+  // addressed to any domain in the Domains list are parsed and stored in
+  // the inbox table (threaded by Message-ID / In-Reply-To / References);
+  // everything else is rejected so the sender gets a bounce.
+  async email(message, env, ctx) {
+    ensureDb(env);
+    try {
+      await handleInboundEmail(message, env);
+    } catch (err) {
+      try {
+        message.setReject("Outbox could not store the message: " +
+          String((err && err.message) || err));
+      } catch {}
+    }
   },
 
   async fetch(request, env, ctx) {
@@ -911,9 +945,10 @@ async function handleRequest(request, env, ctx) {
         );
       }
 
-      return new Response(renderPage(domains, token, showLogout), {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-      });
+      return new Response(
+        renderPage(domains, token, showLogout, await getSignatureTemplate(env)),
+        { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+      );
     }
 
     // Sent-messages history (with search, and the import-result banner
@@ -1761,6 +1796,197 @@ async function handleRequest(request, env, ctx) {
       });
     }
 
+    // --- Inbox (0.15.0) ---------------------------------------------------
+    if (request.method === "GET" && url.pathname === "/inbox/unread") {
+      if (!(await isAuthorized(request, env))) return json({ unread: 0 });
+      if (!env.DB) return json({ unread: 0 });
+      try {
+        await ensureSchema(env);
+        const r = await env.DB.prepare(
+          "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND read = 0"
+        ).first();
+        return json({ unread: (r && Number(r.c)) || 0 });
+      } catch {
+        return json({ unread: 0 });
+      }
+    }
+
+    if (request.method === "GET" && url.pathname === "/inbox") {
+      const denied = await requirePage(request, env, url);
+      if (denied) return denied;
+      if (!env.DB) {
+        const content =
+          '<div class="page-head"><h1>Inbox</h1>' +
+          '<p class="sub">Incoming mail for your domains, threaded and ready to reply.</p></div>' +
+          '<div class="card">' +
+          '<div class="warn">The inbox needs a database — set the NEON_KEY secret to your Neon connection string.</div>' +
+          "</div>";
+        return new Response(
+          renderShell({
+            title: "Inbox — Outbox",
+            active: "inbox",
+            token: token,
+            domains: [],
+            showLogout: showLogout,
+            content: content,
+          }),
+          { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+        );
+      }
+      const token = url.searchParams.get("token") || "";
+      const threadParam = url.searchParams.get("thread") || "";
+      return renderInboxPage(env, token, showLogout, threadParam);
+    }
+
+    if (request.method === "POST" && url.pathname === "/inbox/reply") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const thread = parseInt(body && body.thread, 10);
+      const name = String((body && body.name) || "").trim().slice(0, 100).replace(/["<>]/g, "");
+      const replyBody = String((body && body.body) || "").trim().slice(0, 200000);
+      if (isNaN(thread)) return json({ success: false, error: "thread is required." }, 400);
+      if (!replyBody) return json({ success: false, error: "The reply cannot be empty." }, 400);
+
+      await ensureSchema(env);
+      const inbound = await env.DB.prepare(
+        "SELECT * FROM inbox WHERE id = ? AND direction = 'in'"
+      ).bind(thread).first();
+      if (!inbound) return json({ success: false, error: "That thread no longer exists." }, 404);
+
+      const mailbox = String(inbound.to_address || "").toLowerCase().trim();
+      const mailDomain = mailbox.split("@").pop() || "";
+      const domOk = await env.DB.prepare("SELECT 1 FROM domains WHERE domain = ?").bind(mailDomain).first();
+      if (!domOk) {
+        return json({
+          success: false,
+          error: "Replies must come from one of your domains — " + mailbox + " is not in the Domains list.",
+        }, 400);
+      }
+      const sender = String(inbound.from_address || "");
+      if (!sender) return json({ success: false, error: "The thread has no sender to reply to." }, 400);
+
+      // Threading headers: point at the newest message in the thread and
+      // carry the whole chain, so every mail client groups it correctly.
+      const chain = await env.DB.prepare(
+        "SELECT message_id FROM inbox WHERE thread_root = ? AND message_id IS NOT NULL ORDER BY id ASC"
+      ).bind(inbound.thread_root || inbound.id).all();
+      const refs = (chain.results || []).map(function (r) { return String(r.message_id); });
+      const lastMid = refs.length ? refs[refs.length - 1] : null;
+      const references = refs.join(" ");
+      const rnd = Array.from(crypto.getRandomValues(new Uint8Array(8)))
+        .map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+      const messageId = "<outbox-" + Date.now() + "." + rnd + "@" + mailDomain + ">";
+
+      const sigTemplate = await getSignatureTemplate(env);
+      const subject = String(inbound.subject || "(no subject)");
+      const replySubject = /^re:/i.test(subject) ? subject : "Re: " + subject;
+      const textBody = replyBody + "\n\n" + renderSignature(sigTemplate, name, mailbox, false);
+      const htmlBody =
+        "<p>" + escapeHtml(replyBody).replace(/\r?\n/g, "<br>") + "</p>" +
+        renderSignature(sigTemplate, name, mailbox, true);
+
+      const payload = {
+        from: name ? name + " <" + mailbox + ">" : mailbox,
+        to: [sender],
+        subject: replySubject,
+        text: textBody,
+        html: htmlBody,
+        headers: { "Message-ID": messageId },
+      };
+      if (lastMid) payload.headers["In-Reply-To"] = lastMid;
+      if (references) payload.headers["References"] = references;
+
+      let res;
+      try {
+        res = await fetch(RESEND_ENDPOINT, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + env.RESEND_KEY,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        return json({ success: false, error: "Could not reach Resend: " + err.message }, 500);
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return json({
+          success: false,
+          error: (data && data.message) || "Resend refused the reply (HTTP " + res.status + ").",
+        }, 502);
+      }
+
+      await env.DB.prepare(
+        "INSERT INTO inbox (direction, from_address, from_name, to_address, subject, body, html_body, message_id, in_reply_to, references_hdr, thread_root, resend_id) " +
+        "VALUES ('reply', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ).bind(
+        mailbox, name || null, sender, replySubject, textBody, htmlBody,
+        messageId, lastMid, references, inbound.thread_root || inbound.id,
+        (data && data.id) || null
+      ).run();
+
+      // Remember the name for the next reply.
+      try {
+        await env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('reply_name', ?) " +
+          "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ).bind(name).run();
+      } catch {}
+
+      return json({ success: true, resend_id: (data && data.id) || null });
+    }
+
+    if (request.method === "POST" && url.pathname === "/inbox/remove") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const thread = parseInt(body && body.thread, 10);
+      if (isNaN(thread)) return json({ success: false, error: "thread is required." }, 400);
+      await ensureSchema(env);
+      const row = await env.DB.prepare("SELECT thread_root FROM inbox WHERE id = ?").bind(thread).first();
+      if (!row) return json({ success: true });
+      const root = row.thread_root || thread;
+      const del = await env.DB.prepare("DELETE FROM inbox WHERE thread_root = ?").bind(root).run();
+      return json({ success: true, removed: (del.meta && del.meta.changes) || 0 });
+    }
+
+    if (request.method === "POST" && url.pathname === "/settings/signature") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const tpl = String((body && body.template) === undefined ? "" : body.template);
+      if (tpl.length > 4000) {
+        return json({ success: false, error: "The signature is limited to 4000 characters." }, 400);
+      }
+      try {
+        await ensureSchema(env);
+        await env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('signature_template', ?) " +
+          "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ).bind(tpl).run();
+      } catch (err) {
+        return json({ success: false, error: "Could not save the signature: " + err.message }, 500);
+      }
+      return json({ success: true, template: tpl });
+    }
+
     // The send endpoint
     if (request.method === "POST" && url.pathname === "/send") {
       return handleSend(request, env);
@@ -1835,8 +2061,9 @@ async function handleSend(request, env) {
   const cc = splitAddresses(fields.cc);
   const bcc = splitAddresses(fields.bcc);
   const subject = fields.subject.trim();
-  const text = fields.text.trim();
-  const html = fields.html.trim();
+  // let, not const: the signature is appended to these before sending.
+  let text = fields.text.trim();
+  let html = fields.html.trim();
   const replyTo = fields.reply_to.trim();
   const fromName = fields.from_name.trim().replace(/["<>]/g, "");
   const fromLocal =
@@ -1933,6 +2160,13 @@ async function handleSend(request, env) {
     }
   }
 
+  // The signature rides on every outgoing message: {name}/{email} come
+  // from the sending identity, the template from settings (compose page).
+  const sigTemplate = await getSignatureTemplate(env);
+  const sigEmail = fromLocal + "@" + fromDomain;
+  if (html) html += renderSignature(sigTemplate, fromName, sigEmail, true);
+  if (text) text += "\n\n" + renderSignature(sigTemplate, fromName, sigEmail, false);
+
   const buildPayload = function (fileList) {
     const p = { from, to: recipients, subject };
     if (text) p.text = text;
@@ -2026,6 +2260,117 @@ async function handleSend(request, env) {
   if (wrapped.length) out.attachments_wrapped = wrapped;
   if (errMsg) out.error = errMsg;
   return json(out, httpStatus);
+}
+
+// --- Signature (0.15.0) ---------------------------------------------------
+// Every outgoing message (compose, API sends and replies) gets a
+// signature appended automatically. The template is customizable on the
+// compose page and stored in the settings table; {name} and {email} are
+// filled from the sending identity, and [text](url) turns into a real
+// link in HTML mail (and "text (url)" in plain-text mail).
+const DEFAULT_SIGNATURE =
+  "{name} ({email})\nSent from [outbox](https://github.com/whitedragon-software/outbox)";
+
+async function getSignatureTemplate(env) {
+  try {
+    const r = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'signature_template'"
+    ).first();
+    return (r && r.value) || DEFAULT_SIGNATURE;
+  } catch {
+    return DEFAULT_SIGNATURE;
+  }
+}
+
+function renderSignature(tpl, name, email, html) {
+  let s = String(tpl || DEFAULT_SIGNATURE)
+    .split("{name}").join(String(name || "").trim())
+    .split("{email}").join(String(email || "").trim());
+  if (html) {
+    s = escapeHtml(s)
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, function (m, t, u) {
+        return '<a href="' + u.replace(/"/g, "%22") + '">' + t + "</a>";
+      })
+      .replace(/\r?\n/g, "<br>");
+    return (
+      '<p style="margin:20px 0 0;padding-top:10px;border-top:1px solid #e2e2e2;' +
+      'color:#666;font-size:0.9em">' + s + "</p>"
+    );
+  }
+  return s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, "$1 ($2)");
+}
+
+// --- Receiving (0.15.0) ---------------------------------------------------
+// Inbound mail flows in through Cloudflare Email Routing's email()
+// handler above. Each message is parsed with the vendored postal-mime
+// library and stored in the inbox table; replies stay in the same thread
+// via Message-ID / In-Reply-To / References, both for the mail clients
+// out there and for the inbox view here.
+async function findThreadRoot(env, inReplyTo, references) {
+  const byMid = async (mid) => {
+    if (!mid) return null;
+    try {
+      const r = await env.DB.prepare(
+        "SELECT thread_root FROM inbox WHERE message_id = ? LIMIT 1"
+      ).bind(mid).first();
+      return r && r.thread_root ? Number(r.thread_root) : null;
+    } catch {
+      return null;
+    }
+  };
+  let root = await byMid(inReplyTo);
+  if (root) return root;
+  const refs = String(references || "").split(/\s+/).filter(Boolean);
+  for (const ref of refs) {
+    root = await byMid(ref);
+    if (root) return root;
+  }
+  return null;
+}
+
+async function handleInboundEmail(message, env) {
+  if (!env.DB) {
+    try { message.setReject("Outbox has no database configured (NEON_KEY missing)."); } catch {}
+    return;
+  }
+  const rawBuf = await new Response(message.raw).arrayBuffer();
+  const parsed = await new PostalMime().parse(rawBuf);
+
+  const to = String(message.to || "").toLowerCase().trim();
+  const domain = to.split("@").pop() || "";
+  await ensureSchema(env);
+  const known = await env.DB.prepare(
+    "SELECT 1 FROM domains WHERE domain = ?"
+  ).bind(domain).first();
+  if (!known) {
+    // Not one of our mailboxes — bounce instead of silently collecting.
+    try { message.setReject("Not an Outbox mailbox: " + to); } catch {}
+    return;
+  }
+
+  const from = parsed.from && parsed.from.address
+    ? String(parsed.from.address).toLowerCase().trim()
+    : String(message.from || "").toLowerCase().trim();
+  const fromName = parsed.from && parsed.from.name ? String(parsed.from.name) : null;
+  const subject = String(parsed.subject || "(no subject)");
+  const text = parsed.text ? String(parsed.text) : "";
+  const html = parsed.html ? String(parsed.html) : null;
+  const mid = parsed.messageId ? String(parsed.messageId) : null;
+  const irt = parsed.inReplyTo ? String(parsed.inReplyTo) : null;
+  const refs = parsed.references ? String(parsed.references) : null;
+
+  // A reply to one of our replies (or to anything already in a thread)
+  // keeps the existing thread; otherwise this message starts one.
+  const root = await findThreadRoot(env, irt, refs);
+  const ins = await env.DB.prepare(
+    "INSERT INTO inbox (direction, from_address, from_name, to_address, subject, body, html_body, message_id, in_reply_to, references_hdr, thread_root) " +
+    "VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"
+  ).bind(from, fromName, to, subject, text, html, mid, irt, refs, root).run();
+  const id = ins.meta.last_row_id;
+  if (id && !root) {
+    await env.DB.prepare("UPDATE inbox SET thread_root = ? WHERE id = ?")
+      .bind(id, id).run();
+  }
 }
 
 // Links the attachment files to the archived attempt. Returns false
@@ -3293,6 +3638,10 @@ const ICON_COMPOSE =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
   'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>';
+const ICON_INBOX =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 7 10 6L22 7"/></svg>';
 const ICON_SENT =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
   'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -3367,6 +3716,22 @@ const THEME_SCRIPT = `<script>
       if (el === document.body) return;
       el = el.parentNode;
     }
+  });
+  // Inbox badge: every shell page carries the (hidden) unread counter;
+  // a tiny fetch fills it once the page exists.
+  document.addEventListener("DOMContentLoaded", function () {
+    var badge = document.getElementById("nav-unread");
+    if (!badge) return;
+    var tok = new URLSearchParams(window.location.search).get("token");
+    fetch("/inbox/unread" + (tok ? "?token=" + encodeURIComponent(tok) : ""))
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (d && d.unread) {
+          badge.textContent = d.unread > 99 ? "99+" : String(d.unread);
+          badge.hidden = false;
+        }
+      })
+      .catch(function () {});
   });
   // Double-submit guard: submit bubbles to the document, so this catches
   // the login form whenever it is sent. A timeout re-arms the button if
@@ -3514,6 +3879,7 @@ const SHARED_CSS = `
   .nav-link:hover { background: var(--hover); }
   .nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .nav-link.active svg { opacity: 1; }
+  .nav-badge { margin-left: auto; background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; line-height: 1.4; }
 
   .side-bottom { margin-top: auto; padding-top: 14px; display: flex; flex-direction: column; gap: 10px; }
   .theme-toggle {
@@ -3695,19 +4061,210 @@ const SHARED_CSS = `
   }
 `;
 
+const INBOX_CSS = `
+  .inbox-list { padding: 0; }
+  .thread-row { display: block; padding: 14px 18px; border-bottom: 1px solid var(--border); text-decoration: none; color: inherit; }
+  .thread-row:last-child { border-bottom: 0; }
+  .thread-row:hover { background: var(--hover); }
+  .thread-unread .thread-subject { font-weight: 700; }
+  .thread-top { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .thread-when { margin-left: auto; font-size: 12px; }
+  .thread-subject { margin: 4px 0 2px; }
+  .unread-pill { background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 700; border-radius: 999px; padding: 1px 8px; vertical-align: middle; }
+  .thread-snippet { font-size: 13px; margin-top: 2px; }
+  .thread-meta { font-size: 12px; margin-top: 4px; }
+  .thread-msgs { display: flex; flex-direction: column; gap: 14px; margin: 12px 0 16px; }
+  .msg { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .msg-reply { border-left: 3px solid var(--accent); }
+  .msg-in { border-left: 3px solid var(--border-strong); }
+  .msg-head { font-size: 13px; margin-bottom: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+  .msg-when { margin-left: auto; font-size: 12px; }
+  .msg-body { white-space: pre-wrap; font-size: 14px; line-height: 1.55; word-break: break-word; }
+  .msg-frame { width: 100%; min-height: 320px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+  .reply-card textarea { min-height: 120px; resize: vertical; margin-bottom: 10px; }
+  .reply-foot { display: flex; gap: 10px; align-items: center; margin-top: 4px; }
+  .inbox-unread-note { margin: -6px 0 10px; }
+`;
+
+// The Inbox page (0.15.0): the thread list, or one conversation with its
+// reply form when ?thread= is given. Replies POST to /inbox/reply and
+// reuse the normal sending path (Resend) with the threading headers set,
+// so mail clients and this inbox agree on what belongs together.
+async function renderInboxPage(env, token, showLogout, threadParam) {
+  await ensureSchema(env);
+  const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
+  const threadId = parseInt(threadParam, 10);
+  const extraCss = INBOX_CSS;
+  let content = "";
+
+  const fmtTime = (t) => escapeHtml(String(t || "").slice(0, 16)) + " UTC";
+  const who = (m) => {
+    const addr = escapeHtml(m.direction === "reply" ? m.to_address : m.from_address);
+    return escapeHtml(m.direction === "reply" ? (m.from_name || "") : (m.from_name || "")) +
+      (m.from_name ? " " : "") + '<span class="muted">&lt;' + addr + "&gt;</span>";
+  };
+  const msgCard = function (m) {
+    const label = m.direction === "reply" ? "You" : escapeHtml(m.from_name || m.from_address);
+    const head =
+      '<div class="msg-head"><strong>' + label + "</strong> " +
+      '<span class="muted">' + (m.direction === "reply"
+        ? "replied to " + escapeHtml(m.to_address)
+        : "wrote to " + escapeHtml(m.to_address)) +
+      "</span><span class=\"msg-when\">" + fmtTime(m.created_at) + "</span></div>";
+    const body = m.html_body
+      ? '<iframe class="msg-frame" sandbox="" srcdoc="' + escapeHtml(m.html_body) + '"></iframe>'
+      : '<div class="msg-body">' + escapeHtml(m.body || "") + "</div>";
+    return '<div class="msg ' + (m.direction === "reply" ? "msg-reply" : "msg-in") + '">' +
+      head + body + "</div>";
+  };
+
+  if (threadId && !isNaN(threadId)) {
+    const inbound = await env.DB.prepare(
+      "SELECT * FROM inbox WHERE id = ? AND direction = 'in'"
+    ).bind(threadId).first();
+
+    if (!inbound) {
+      content =
+        '<div class="page-head"><h1>Inbox</h1></div>' +
+        '<div class="card"><div class="warn">That thread no longer exists.</div>' +
+        '<p class="muted"><a href="/inbox' + tokenParam + '">Back to the inbox</a></p></div>';
+    } else {
+      await env.DB.prepare(
+        "UPDATE inbox SET read = 1 WHERE thread_root = ? AND direction = 'in'"
+      ).bind(inbound.thread_root || inbound.id).run();
+      const msgs = await env.DB.prepare(
+        "SELECT * FROM inbox WHERE thread_root = ? ORDER BY id ASC"
+      ).bind(inbound.thread_root || inbound.id).all();
+      const rn = await env.DB.prepare(
+        "SELECT value FROM settings WHERE key = 'reply_name'"
+      ).first();
+
+      const sender = escapeHtml(
+        (inbound.from_name ? inbound.from_name + " " : "") + "<" + inbound.from_address + ">"
+      );
+      const mailbox = escapeHtml(inbound.to_address);
+      const msgHtml = (msgs.results || []).map(msgCard).join("");
+
+      content =
+        '<div class="page-head"><h1>' + escapeHtml(inbound.subject || "(no subject)") + "</h1>" +
+        '<p class="sub">Thread with ' + sender + " · to " + mailbox + "</p></div>" +
+        '<p class="muted"><a href="/inbox' + tokenParam + '">&larr; Back to the inbox</a></p>' +
+        '<div class="thread-msgs">' + msgHtml + "</div>" +
+        '<div class="card reply-card">' +
+        "<h2>Reply</h2>" +
+        '<p class="muted">From <strong>' + mailbox + "</strong> to " + sender +
+        " — the signature is added automatically.</p>" +
+        '<form id="reply-form">' +
+        '<input id="reply-name" type="text" placeholder="Your name" value="' +
+        escapeHtml((rn && rn.value) || "") + '">' +
+        '<textarea id="reply-body" rows="6" placeholder="Your reply…" required></textarea>' +
+        '<div class="reply-foot">' +
+        '<button type="submit" class="btn">Send reply</button>' +
+        '<button type="button" id="thread-delete" class="btn ghost small">Delete thread</button>' +
+        "</div>" +
+        '<div class="status" id="reply-status"></div>' +
+        "</form></div>" +
+        "<script>(function () {" +
+        "var thread = " + JSON.stringify(inbound.id) + ";" +
+        "var token = " + JSON.stringify(token) + ";" +
+        "function post(url, payload) { return fetch(url + (token ? '?token=' + encodeURIComponent(token) : ''), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).then(function (r) { return r.json(); }); }" +
+        "function setStatus(el, msg, kind) { el.textContent = msg; el.className = 'status ' + (kind || ''); }" +
+        "var form = document.getElementById('reply-form');" +
+        "var status = document.getElementById('reply-status');" +
+        "form.addEventListener('submit', function (e) {" +
+        "e.preventDefault();" +
+        "var name = document.getElementById('reply-name').value;" +
+        "var body = document.getElementById('reply-body').value;" +
+        "if (!body.trim()) { setStatus(status, 'Write a reply first.', 'error'); return; }" +
+        "var btn = form.querySelector('button[type=submit]'); btn.disabled = true;" +
+        "post('/inbox/reply', { thread: thread, name: name, body: body }).then(function (d) {" +
+        "if (d && d.success) { setStatus(status, 'Reply sent — it is in the thread below. Reloading…', 'ok'); setTimeout(function () { location.reload(); }, 900); }" +
+        "else { setStatus(status, (d && d.error) || 'Could not send the reply.', 'error'); btn.disabled = false; }" +
+        "}).catch(function (err) { setStatus(status, 'Network error: ' + err, 'error'); btn.disabled = false; });" +
+        "});" +
+        "var del = document.getElementById('thread-delete');" +
+        "del.addEventListener('click', function () {" +
+        "if (!window.confirm('Delete the whole thread?')) return;" +
+        "del.disabled = true;" +
+        "post('/inbox/remove', { thread: thread }).then(function () {" +
+        "window.location.href = '/inbox' + (token ? '?token=' + encodeURIComponent(token) : ''); });" +
+        "});" +
+        "})();</scr" + "ipt>";
+    }
+  } else {
+    const unread = await env.DB.prepare(
+      "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND read = 0"
+    ).first();
+    const unreadCount = (unread && Number(unread.c)) || 0;
+    const threads = await env.DB.prepare(
+      "SELECT i.id, i.from_address, i.from_name, i.to_address, i.subject, i.body, i.read, i.created_at, " +
+      "(SELECT COUNT(*)::int FROM inbox r WHERE r.thread_root = i.thread_root AND r.direction = 'reply') AS reply_count, " +
+      "(SELECT MAX(created_at) FROM inbox m WHERE m.thread_root = i.thread_root) AS last_at " +
+      "FROM inbox i WHERE i.direction = 'in' " +
+      "ORDER BY last_at DESC NULLS LAST, i.id DESC LIMIT 100"
+    ).all();
+    const rows = (threads.results || []).map(function (t) {
+      const snippet = String(t.body || "").replace(/\s+/g, " ").slice(0, 110);
+      const unreadDot = t.read ? "" : '<span class="unread-pill">unread</span>';
+      return (
+        '<a class="thread-row' + (t.read ? "" : " thread-unread") + '" href="/inbox?thread=' + t.id + tokenParam + '">' +
+        '<div class="thread-top"><strong>' + escapeHtml(t.from_name || t.from_address) + "</strong>" +
+        '<span class="muted">&lt;' + escapeHtml(t.from_address) + "&gt;</span>" +
+        '<span class="thread-when">' + fmtTime(t.last_at || t.created_at) + "</span></div>" +
+        '<div class="thread-subject">' + escapeHtml(t.subject || "(no subject)") + " " + unreadDot + "</div>" +
+        (snippet ? '<div class="muted thread-snippet">' + escapeHtml(snippet) + "…</div>" : "") +
+        '<div class="muted thread-meta">to ' + escapeHtml(t.to_address) +
+        (t.reply_count ? " · " + t.reply_count + (t.reply_count === 1 ? " reply" : " replies") : "") + "</div>" +
+        "</a>"
+      );
+    }).join("");
+
+    content =
+      '<div class="page-head"><h1>Inbox</h1>' +
+      '<p class="sub">Incoming mail for your domains, delivered by Cloudflare Email Routing. ' +
+      "Replies stay in the same thread, signatures included.</p></div>" +
+      (unreadCount
+        ? '<p class="muted inbox-unread-note">' + unreadCount + " unread</p>"
+        : "") +
+      '<div class="card inbox-list">' +
+      (rows || '<p class="muted">Nothing here yet. Turn on Email Routing for your domain ' +
+        "(Cloudflare dashboard → Email → Email Routing → enable, then point the " +
+        "catch-all rule at this Worker) and mail to any address at your domains " +
+        "lands right here.</p>") +
+      "</div>";
+  }
+
+  const domains = await getDomains(env);
+  return new Response(
+    renderShell({
+      title: "Inbox — Outbox",
+      active: "inbox",
+      token: token,
+      domains: domains,
+      showLogout: showLogout,
+      content: content,
+      extraCss: extraCss,
+    }),
+    { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+  );
+}
+
 function renderShell(o) {
   const token = o.token || "";
   const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
-  const navLink = function (href, key, label, icon) {
+  const navLink = function (href, key, label, icon, badge) {
     const active = o.active === key;
     return (
       '<a class="nav-link' + (active ? " active" : "") + '" href="' + href + '"' +
       (active ? ' aria-current="page"' : "") + ">" +
-      icon + "<span>" + label + "</span></a>"
+      icon + "<span>" + label + "</span>" +
+      (badge ? '<span class="nav-badge" id="nav-unread" hidden></span>' : "") +
+      "</a>"
     );
   };
   const nav =
     navLink("/" + tokenParam, "compose", "Compose", ICON_COMPOSE) +
+    navLink("/inbox" + tokenParam, "inbox", "Inbox", ICON_INBOX, true) +
     navLink("/sent" + tokenParam, "sent", "Sent", ICON_SENT) +
     navLink("/automation" + tokenParam, "automation", "Automation", ICON_AUTOMATION) +
     navLink("/usage" + tokenParam, "usage", "Usage", ICON_USAGE) +
@@ -3831,10 +4388,11 @@ function renderLoginPage(next, error) {
 </html>`;
 }
 
-function renderPage(domains, token, showLogout) {
+function renderPage(domains, token, showLogout, sigTemplate) {
   const domainsJson = JSON.stringify(domains).replace(/</g, "\\u003c");
   const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
   const blockedJson = JSON.stringify(Array.from(BLOCKED_EXTS)).replace(/</g, "\\u003c");
+  const sigJson = JSON.stringify(sigTemplate || DEFAULT_SIGNATURE).replace(/</g, "\\u003c");
 
   // The picker appears with two or more domains; the first is the default.
   const domainOptions = domains
@@ -3888,6 +4446,13 @@ function renderPage(domains, token, showLogout) {
     </div>
     <ul id="attachment-list" class="attach-list" hidden></ul>
     <div class="hint" id="attachment-hint">Optional — any file type accepted. Up to 10 files, 10 MB each, 25 MB total. Types email providers refuse (like .js or .exe) travel as a .zip with the original file inside. Archived with the message in your database and sent via Resend.</div>
+    <details class="sig-editor">
+      <summary>Signature</summary>
+      <p class="hint">Added automatically to every outgoing message. {name} and {email} fill in from the From fields; [text](url) becomes a link. Empty restores the default.</p>
+      <textarea id="sig-template" rows="4"></textarea>
+      <div class="row"><button type="button" id="sig-save" class="btn ghost small">Save signature</button></div>
+      <div class="status" id="sig-status"></div>
+    </details>
     <button id="submit-btn" type="submit" class="btn block">Send email</button>
   </form>
   <div class="status" id="status"></div>
@@ -3962,6 +4527,9 @@ function renderPage(domains, token, showLogout) {
   }
   .attach-list button:hover { text-decoration: underline; }
   .hint.err { color: var(--err); }
+  .sig-editor { margin: 14px 0; }
+  .sig-editor summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  .sig-editor textarea { min-height: 90px; margin-top: 8px; font-family: inherit; }
 `;
 
   const script = `<script>
@@ -3969,6 +4537,35 @@ function renderPage(domains, token, showLogout) {
   var DOMAINS = ${domainsJson};
   var TOKEN = ${tokenJson};
   var BLOCKED = ${blockedJson};
+  var SIG_TEMPLATE = ${sigJson};
+  var sigTa = document.getElementById("sig-template");
+  var sigStatus = document.getElementById("sig-status");
+  var sigSave = document.getElementById("sig-save");
+  if (sigTa && sigSave) {
+    sigTa.value = SIG_TEMPLATE;
+    sigSave.addEventListener("click", function () {
+      sigSave.disabled = true;
+      var tok = new URLSearchParams(window.location.search).get("token");
+      fetch("/settings/signature" + (tok ? "?token=" + encodeURIComponent(tok) : ""), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ template: sigTa.value })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        sigSave.disabled = false;
+        if (d && d.success) {
+          sigStatus.textContent = "Signature saved — it rides on every outgoing message.";
+          sigStatus.className = "status ok";
+        } else {
+          sigStatus.textContent = (d && d.error) || "Could not save the signature.";
+          sigStatus.className = "status error";
+        }
+      }).catch(function (err) {
+        sigSave.disabled = false;
+        sigStatus.textContent = "Network error: " + err;
+        sigStatus.className = "status error";
+      });
+    });
+  }
   // Mirrors the server's list of extensions mail providers refuse as raw
   // files — those are sent wrapped in a zip with the original inside, so
   // the list row says so up front.
@@ -5428,3 +6025,5104 @@ function renderUsagePage(stats, token, domains, showLogout, storage) {
     script: script,
   });
 }
+
+// --- Embedded postal-mime v4.3.1 (vendored, MIT license) -----------------
+// Parses raw inbound MIME into structured messages (headers, text, html,
+// attachment metadata) inside the Worker runtime. Bundled into this single
+// file with esbuild from npm postal-mime@4.3.1 so the one-file deploy
+// model holds. The whole library lives in an IIFE so its internal helpers
+// (escapeHtml and friends) can never collide with the Worker's own.
+// https://github.com/niclas-nickchen/postal-mime · MIT
+const PostalMime = (function () {
+// node_modules/postal-mime/dist/esm/decode-strings.js
+var textEncoder = new TextEncoder();
+var isWsp = (c) => c === 32 || c === 9;
+var base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+var base64Lookup = new Uint8Array(256);
+for (let i = 0; i < base64Chars.length; i++) {
+  base64Lookup[base64Chars.charCodeAt(i)] = i;
+}
+function decodeBase64(base64) {
+  let len = base64.length;
+  while (len > 0 && base64.charAt(len - 1) === "=") {
+    len--;
+  }
+  if (len % 4 === 1) {
+    len--;
+  }
+  const remainder = len % 4;
+  const bufferLength = Math.floor(len / 4) * 3 + (remainder ? remainder - 1 : 0);
+  const arrayBuffer = new ArrayBuffer(bufferLength);
+  const bytes = new Uint8Array(arrayBuffer);
+  let p = 0;
+  for (let i = 0; i < len; i += 4) {
+    let encoded1 = base64Lookup[base64.charCodeAt(i)];
+    let encoded2 = base64Lookup[base64.charCodeAt(i + 1)];
+    let encoded3 = base64Lookup[base64.charCodeAt(i + 2)];
+    let encoded4 = base64Lookup[base64.charCodeAt(i + 3)];
+    bytes[p++] = encoded1 << 2 | encoded2 >> 4;
+    if (p < bufferLength) {
+      bytes[p++] = (encoded2 & 15) << 4 | encoded3 >> 2;
+    }
+    if (p < bufferLength) {
+      bytes[p++] = (encoded3 & 3) << 6 | encoded4 & 63;
+    }
+  }
+  return arrayBuffer;
+}
+var charsetAliases = /* @__PURE__ */ new Map([
+  // Hebrew. The logical and explicit ordering variants share the iso-8859-8 index.
+  ["iso88598i", "iso-8859-8"],
+  ["iso88598e", "iso-8859-8"],
+  // Japanese. WHATWG shift_jis is the Windows-31J index, so cp932 text decodes
+  // identically, including the NEC and IBM extension rows.
+  ["shiftjis", "shift_jis"],
+  ["windows31j", "shift_jis"],
+  ["mskanji", "shift_jis"],
+  ["eucjp", "euc-jp"],
+  // ISO-2022-JP, including the -1 / -2 supersets. Escape sequences outside plain
+  // ISO-2022-JP (JIS X 0212, the non-Japanese G2 sets, and the SO/SI katakana shifts
+  // cp50222 uses) decode to replacement characters, but the Japanese text around them
+  // still comes out right.
+  ["iso2022jp", "iso-2022-jp"],
+  ["iso2022jp1", "iso-2022-jp"],
+  ["iso2022jp2", "iso-2022-jp"],
+  ["junet", "iso-2022-jp"],
+  // Korean. The WHATWG euc-kr index is the extended cp949 / UHC index.
+  ["euckr", "euc-kr"],
+  ["uhc", "euc-kr"],
+  // Thai.
+  ["tis620", "windows-874"]
+]);
+var codePageAliases = /* @__PURE__ */ new Map([
+  ["932", "shift_jis"],
+  ["936", "gbk"],
+  ["949", "euc-kr"],
+  ["950", "big5"],
+  ["874", "windows-874"],
+  // Microsoft's EUC-JP and ISO-2022-JP variants. euc-jp and iso-2022-jp cover
+  // everything they can express.
+  ["51932", "euc-jp"],
+  ["50220", "iso-2022-jp"],
+  ["50221", "iso-2022-jp"],
+  ["50222", "iso-2022-jp"]
+]);
+var codePagePattern = /^(?:cp|windows|ms|ibm)(\d+)$/;
+function normalizeCharset(charset) {
+  return charset.replace(/^(?:x-ms-|x-|cs)/, "").replace(/[\s._-]+/g, "");
+}
+var ENCODING_LABELS = new Set([
+  // UTF-8
+  "unicode-1-1-utf-8 unicode11utf8 unicode20utf8 utf-8 utf8 x-unicode20utf8",
+  // IBM866
+  "866 cp866 csibm866 ibm866",
+  // ISO-8859-2
+  "csisolatin2 iso-8859-2 iso-ir-101 iso8859-2 iso88592 iso_8859-2 iso_8859-2:1987 l2 latin2",
+  // ISO-8859-3
+  "csisolatin3 iso-8859-3 iso-ir-109 iso8859-3 iso88593 iso_8859-3 iso_8859-3:1988 l3 latin3",
+  // ISO-8859-4
+  "csisolatin4 iso-8859-4 iso-ir-110 iso8859-4 iso88594 iso_8859-4 iso_8859-4:1988 l4 latin4",
+  // ISO-8859-5
+  "csisolatincyrillic cyrillic iso-8859-5 iso-ir-144 iso8859-5 iso88595 iso_8859-5 iso_8859-5:1988",
+  // ISO-8859-6
+  "arabic asmo-708 csiso88596e csiso88596i csisolatinarabic ecma-114 iso-8859-6 iso-8859-6-e",
+  "iso-8859-6-i iso-ir-127 iso8859-6 iso88596 iso_8859-6 iso_8859-6:1987",
+  // ISO-8859-7
+  "csisolatingreek ecma-118 elot_928 greek greek8 iso-8859-7 iso-ir-126 iso8859-7 iso88597 iso_8859-7",
+  "iso_8859-7:1987 sun_eu_greek",
+  // ISO-8859-8
+  "csiso88598e csisolatinhebrew hebrew iso-8859-8 iso-8859-8-e iso-ir-138 iso8859-8 iso88598 iso_8859-8",
+  "iso_8859-8:1988 visual",
+  // ISO-8859-8-I
+  "csiso88598i iso-8859-8-i logical",
+  // ISO-8859-10
+  "csisolatin6 iso-8859-10 iso-ir-157 iso8859-10 iso885910 l6 latin6",
+  // ISO-8859-13
+  "iso-8859-13 iso8859-13 iso885913",
+  // ISO-8859-14
+  "iso-8859-14 iso8859-14 iso885914",
+  // ISO-8859-15
+  "csisolatin9 iso-8859-15 iso8859-15 iso885915 iso_8859-15 l9",
+  // ISO-8859-16
+  "iso-8859-16",
+  // KOI8-R
+  "cskoi8r koi koi8 koi8-r koi8_r",
+  // KOI8-U
+  "koi8-ru koi8-u",
+  // macintosh
+  "csmacintosh mac macintosh x-mac-roman",
+  // windows-874
+  "dos-874 iso-8859-11 iso8859-11 iso885911 tis-620 windows-874",
+  // windows-1250
+  "cp1250 windows-1250 x-cp1250",
+  // windows-1251
+  "cp1251 windows-1251 x-cp1251",
+  // windows-1252
+  "ansi_x3.4-1968 ascii cp1252 cp819 csisolatin1 ibm819 iso-8859-1 iso-ir-100 iso8859-1 iso88591",
+  "iso_8859-1 iso_8859-1:1987 l1 latin1 us-ascii windows-1252 x-cp1252",
+  // windows-1253
+  "cp1253 windows-1253 x-cp1253",
+  // windows-1254
+  "cp1254 csisolatin5 iso-8859-9 iso-ir-148 iso8859-9 iso88599 iso_8859-9 iso_8859-9:1989 l5 latin5",
+  "windows-1254 x-cp1254",
+  // windows-1255
+  "cp1255 windows-1255 x-cp1255",
+  // windows-1256
+  "cp1256 windows-1256 x-cp1256",
+  // windows-1257
+  "cp1257 windows-1257 x-cp1257",
+  // windows-1258
+  "cp1258 windows-1258 x-cp1258",
+  // x-mac-cyrillic
+  "x-mac-cyrillic x-mac-ukrainian",
+  // GBK
+  "chinese csgb2312 csiso58gb231280 gb2312 gb_2312 gb_2312-80 gbk iso-ir-58 x-gbk",
+  // gb18030
+  "gb18030",
+  // Big5
+  "big5 big5-hkscs cn-big5 csbig5 x-x-big5",
+  // EUC-JP
+  "cseucpkdfmtjapanese euc-jp x-euc-jp",
+  // ISO-2022-JP
+  "csiso2022jp iso-2022-jp",
+  // Shift_JIS
+  "csshiftjis ms932 ms_kanji shift-jis shift_jis sjis windows-31j x-sjis",
+  // EUC-KR
+  "cseuckr csksc56011987 euc-kr iso-ir-149 korean ks_c_5601-1987 ks_c_5601-1989 ksc5601 ksc_5601",
+  "windows-949",
+  // replacement
+  "csiso2022kr hz-gb-2312 iso-2022-cn iso-2022-cn-ext iso-2022-kr replacement",
+  // x-user-defined
+  "x-user-defined"
+].join(" ").split(" "));
+var REPLACEMENT_LABELS = /* @__PURE__ */ new Set([
+  "csiso2022kr",
+  "hz-gb-2312",
+  "iso-2022-cn",
+  "iso-2022-cn-ext",
+  "iso-2022-kr",
+  "replacement"
+]);
+var replacementDecoder = {
+  encoding: "replacement",
+  decode: (input) => input && input.byteLength ? "\uFFFD" : ""
+};
+var UTF16_LABELS = /* @__PURE__ */ new Map([
+  ["utf-16", "utf-16"],
+  ["utf16", "utf-16"],
+  ["utf_16", "utf-16"],
+  ["utf-16le", "utf-16le"],
+  ["utf-16be", "utf-16be"]
+]);
+function resolveLabel(charset) {
+  charset = (charset || "utf8").trim().toLowerCase();
+  if (ENCODING_LABELS.has(charset)) {
+    return charset;
+  }
+  const utf16 = UTF16_LABELS.get(charset);
+  if (utf16) {
+    return utf16;
+  }
+  const normalized = normalizeCharset(charset);
+  const codePage = normalized.match(codePagePattern);
+  const alias = codePage && codePageAliases.get(codePage[1]) || charsetAliases.get(normalized) || normalized;
+  return ENCODING_LABELS.has(alias) ? alias : null;
+}
+var decoders = /* @__PURE__ */ new Map();
+function tryDecoder(label) {
+  if (REPLACEMENT_LABELS.has(label)) {
+    return replacementDecoder;
+  }
+  let decoder = decoders.get(label);
+  if (decoder === void 0) {
+    decoder = null;
+    try {
+      decoder = new TextDecoder(label);
+    } catch {
+    }
+    decoders.set(label, decoder);
+  }
+  return decoder;
+}
+var utf8Decoder = new TextDecoder();
+function findDecoder(charset) {
+  const label = resolveLabel(charset);
+  return label ? tryDecoder(label) : null;
+}
+function getDecoder(charset) {
+  return findDecoder(charset) || tryDecoder("windows-1252") || utf8Decoder;
+}
+var UTF16_ENCODINGS = /* @__PURE__ */ new Set(["utf-16le", "utf-16be"]);
+var UTF16_UNORDERED_LABELS = /* @__PURE__ */ new Set(["utf-16"]);
+function bomByteOrder(bytes) {
+  if (bytes[0] === 254 && bytes[1] === 255) {
+    return "utf-16be";
+  }
+  if (bytes[0] === 255 && bytes[1] === 254) {
+    return "utf-16le";
+  }
+  return null;
+}
+function isUtf8(bytes) {
+  for (let i = 0; i < bytes.length; ) {
+    const lead = bytes[i];
+    if (lead < 128) {
+      i++;
+      continue;
+    }
+    let count;
+    if (lead >= 194 && lead <= 223) {
+      count = 1;
+    } else if (lead >= 224 && lead <= 239) {
+      count = 2;
+    } else if (lead >= 240 && lead <= 244) {
+      count = 3;
+    } else {
+      return false;
+    }
+    if (i + count >= bytes.length) {
+      return false;
+    }
+    const second = bytes[i + 1];
+    const min = lead === 224 ? 160 : lead === 240 ? 144 : 128;
+    const max = lead === 237 ? 159 : lead === 244 ? 143 : 191;
+    if (second < min || second > max) {
+      return false;
+    }
+    for (let k = 2; k <= count; k++) {
+      if ((bytes[i + k] & 192) !== 128) {
+        return false;
+      }
+    }
+    i += count + 1;
+  }
+  return true;
+}
+function decodeUtf8OrWindows1252(bytes, utf8 = utf8Decoder) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return isUtf8(view) ? utf8.decode(view) : getDecoder("windows-1252").decode(view);
+}
+function decodeCharset(bytes, charset) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const label = resolveLabel(charset);
+  let decoder = label ? tryDecoder(label) : null;
+  if (label && UTF16_UNORDERED_LABELS.has(label)) {
+    const order = bomByteOrder(view);
+    decoder = order && tryDecoder(order) || decoder;
+  }
+  return decoder ? decoder.decode(view) : decodeUtf8OrWindows1252(view);
+}
+var META_PRESCAN_BYTES = 1024;
+var CHARSET_ATTRIBUTE = /charset\s*=\s*["']?\s*([^\s"';>]+)/;
+function sniffHtmlCharset(bytes) {
+  const head = utf8Decoder.decode(bytes.subarray(0, META_PRESCAN_BYTES)).toLowerCase();
+  let pos = 0;
+  while ((pos = head.indexOf("<meta", pos)) >= 0) {
+    let end = head.indexOf(">", pos);
+    if (end < 0) {
+      end = head.length;
+    }
+    const match2 = CHARSET_ATTRIBUTE.exec(head.slice(pos, end));
+    if (match2) {
+      return match2[1];
+    }
+    pos = end;
+  }
+  return null;
+}
+function decodeText(bytes, charset, html) {
+  const view = new Uint8Array(bytes);
+  if (charset) {
+    return decodeCharset(view, charset);
+  }
+  const sniffed = html ? sniffHtmlCharset(view) : null;
+  const decoder = sniffed ? findDecoder(sniffed) : null;
+  if (!decoder || UTF16_ENCODINGS.has(decoder.encoding)) {
+    return decodeUtf8OrWindows1252(view);
+  }
+  return (decoder.encoding === "x-user-defined" ? getDecoder("windows-1252") : decoder).decode(view);
+}
+async function blobToArrayBuffer(blob) {
+  if ("arrayBuffer" in blob) {
+    return await blob.arrayBuffer();
+  }
+  const fr = new FileReader();
+  return new Promise((resolve, reject) => {
+    fr.onload = () => {
+      resolve(fr.result);
+    };
+    fr.onerror = () => {
+      reject(fr.error);
+    };
+    fr.readAsArrayBuffer(blob);
+  });
+}
+function hexNibble(c) {
+  if (c >= 48 && c <= 57) {
+    return c - 48;
+  }
+  if (c >= 97 && c <= 102) {
+    return c - 97 + 10;
+  }
+  if (c >= 65 && c <= 70) {
+    return c - 65 + 10;
+  }
+  return -1;
+}
+function foldLineBreaks(str) {
+  return str.replace(/[\r\n]+/g, " ");
+}
+function decodeWord(charset, encoding, str) {
+  let splitPos = charset.indexOf("*");
+  if (splitPos >= 0) {
+    charset = charset.slice(0, splitPos);
+  }
+  encoding = encoding.toUpperCase();
+  let byteStr;
+  if (encoding === "Q") {
+    str = str.replace(/=\s+([0-9a-fA-F])/g, "=$1").replace(/[_\s]/g, " ");
+    let buf = textEncoder.encode(str);
+    let encodedBytes = [];
+    for (let i = 0, len = buf.length; i < len; i++) {
+      let c = buf[i];
+      if (i <= len - 2 && c === 61) {
+        let high = hexNibble(buf[i + 1]);
+        let low = hexNibble(buf[i + 2]);
+        if (high >= 0 && low >= 0) {
+          encodedBytes.push(high << 4 | low);
+          i += 2;
+          continue;
+        }
+      }
+      encodedBytes.push(c);
+    }
+    byteStr = new ArrayBuffer(encodedBytes.length);
+    let dataView = new DataView(byteStr);
+    for (let i = 0, len = encodedBytes.length; i < len; i++) {
+      dataView.setUint8(i, encodedBytes[i]);
+    }
+  } else if (encoding === "B") {
+    byteStr = decodeBase64(str.replace(/[^a-zA-Z0-9\+\/=]+/g, ""));
+  } else {
+    byteStr = textEncoder.encode(str);
+  }
+  return foldLineBreaks(decodeCharset(byteStr, charset));
+}
+var ENCODED_WORD_PATTERN = "=\\?([^?\\s]+)\\?([QqBb])\\?([^?]*)\\?=";
+var ENCODED_WORD_REGEX = new RegExp(ENCODED_WORD_PATTERN, "g");
+var WORD_SEPARATOR_REGEX = /^[ \t\r\n]+$/;
+var ENCODED_WORDS_ONLY_REGEX = new RegExp(`^(?:${ENCODED_WORD_PATTERN}\\s*)+$`);
+function isEncodedWordsOnly(str) {
+  return ENCODED_WORDS_ONLY_REGEX.test(str);
+}
+function splitEncodedWords(str) {
+  const tokens = [];
+  ENCODED_WORD_REGEX.lastIndex = 0;
+  let pos = 0;
+  let match2;
+  while (match2 = ENCODED_WORD_REGEX.exec(str)) {
+    if (match2.index > pos) {
+      tokens.push({ text: str.substring(pos, match2.index) });
+    }
+    tokens.push({ charset: match2[1], encoding: match2[2], encodedText: match2[3] });
+    pos = match2.index + match2[0].length;
+  }
+  if (pos < str.length) {
+    tokens.push({ text: str.substring(pos) });
+  }
+  return tokens;
+}
+function canJoinWords(left, right) {
+  const encoding = left.encoding.toUpperCase();
+  if (left.charset !== right.charset || encoding !== right.encoding.toUpperCase()) {
+    return false;
+  }
+  if (encoding === "B") {
+    return left.encodedText.length % 4 === 0 && !left.padded;
+  }
+  return true;
+}
+function renderTokens(tokens, joinWords) {
+  let result = "";
+  let pending = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.text !== void 0) {
+      const nextToken = tokens[i + 1];
+      if (pending && nextToken && nextToken.text === void 0 && WORD_SEPARATOR_REGEX.test(token.text)) {
+        continue;
+      }
+      if (pending) {
+        result += decodeWord(pending.charset, pending.encoding, pending.encodedText);
+        pending = null;
+      }
+      result += token.text;
+      continue;
+    }
+    if (pending && joinWords && canJoinWords(pending, token)) {
+      pending.encodedText += token.encodedText;
+      pending.padded = token.encodedText.endsWith("=");
+      continue;
+    }
+    if (pending) {
+      result += decodeWord(pending.charset, pending.encoding, pending.encodedText);
+    }
+    pending = {
+      charset: token.charset,
+      encoding: token.encoding,
+      encodedText: token.encodedText,
+      padded: token.encodedText.endsWith("=")
+    };
+  }
+  if (pending) {
+    result += decodeWord(pending.charset, pending.encoding, pending.encodedText);
+  }
+  return result;
+}
+function decodeWords(str) {
+  const tokens = splitEncodedWords((str || "").toString());
+  const result = renderTokens(tokens, true);
+  return result.indexOf("\uFFFD") < 0 ? result : renderTokens(tokens, false);
+}
+function decodeURIComponentWithCharset(encodedStr, charset) {
+  charset = charset || "utf-8";
+  let encodedBytes = [];
+  for (let i = 0; i < encodedStr.length; i++) {
+    let c = encodedStr.charAt(i);
+    const high = c === "%" ? hexNibble(encodedStr.charCodeAt(i + 1)) : -1;
+    const low = high >= 0 ? hexNibble(encodedStr.charCodeAt(i + 2)) : -1;
+    if (low >= 0) {
+      encodedBytes.push(high << 4 | low);
+      i += 2;
+    } else if (c.charCodeAt(0) > 126) {
+      const bytes = textEncoder.encode(c);
+      for (let j = 0; j < bytes.length; j++) {
+        encodedBytes.push(bytes[j]);
+      }
+    } else {
+      encodedBytes.push(c.charCodeAt(0));
+    }
+  }
+  const byteStr = new ArrayBuffer(encodedBytes.length);
+  const dataView = new DataView(byteStr);
+  for (let i = 0, len = encodedBytes.length; i < len; i++) {
+    dataView.setUint8(i, encodedBytes[i]);
+  }
+  return decodeCharset(byteStr, charset);
+}
+function decodeParameterValueContinuations(header) {
+  let paramKeys = /* @__PURE__ */ new Map();
+  Object.keys(header.params).forEach((key) => {
+    let match2 = key.match(/\*((\d+)\*?)?$/);
+    if (!match2) {
+      return;
+    }
+    let actualKey = key.slice(0, match2.index).toLowerCase();
+    let nr = Number(match2[2]) || 0;
+    let paramVal = paramKeys.get(actualKey);
+    if (!paramVal) {
+      paramVal = {
+        charset: null,
+        values: []
+      };
+      paramKeys.set(actualKey, paramVal);
+    }
+    let value = header.params[key];
+    let encoded = match2[0].charAt(match2[0].length - 1) === "*";
+    if (nr === 0 && encoded && (match2 = value.match(/^([^']*)'[^']*'(.*)$/))) {
+      paramVal.charset = match2[1] || "utf-8";
+      value = match2[2];
+    }
+    paramVal.values.push({ nr, value, encoded });
+    delete header.params[key];
+  });
+  paramKeys.forEach((paramVal, key) => {
+    if (Object.prototype.hasOwnProperty.call(header.params, key)) {
+      return;
+    }
+    let result = "";
+    let pending = "";
+    for (let part of paramVal.values.sort((a, b) => a.nr - b.nr)) {
+      if (part.encoded) {
+        pending += part.value;
+        continue;
+      }
+      if (pending) {
+        result += decodeURIComponentWithCharset(pending, paramVal.charset);
+        pending = "";
+      }
+      result += part.value;
+    }
+    if (pending) {
+      result += decodeURIComponentWithCharset(pending, paramVal.charset);
+    }
+    header.params[key] = result;
+  });
+}
+
+// node_modules/postal-mime/dist/esm/pass-through-decoder.js
+var PassThroughDecoder = class {
+  constructor() {
+    this.chunks = [];
+    this.runBuffer = null;
+    this.runStart = 0;
+    this.runEnd = 0;
+    this.pendingLineBreak = null;
+  }
+  // Whether the bytes sit in the run's buffer right at the end of the run
+  continuesRun(bytes) {
+    return bytes.buffer === this.runBuffer && bytes.byteOffset === this.runEnd;
+  }
+  flushRun() {
+    if (this.runBuffer && this.runEnd > this.runStart) {
+      this.chunks.push(new Uint8Array(this.runBuffer, this.runStart, this.runEnd - this.runStart));
+    }
+    this.runBuffer = null;
+  }
+  update(line, lineBreak) {
+    const pending = this.pendingLineBreak;
+    if (pending && this.continuesRun(pending) && line.buffer === this.runBuffer && line.byteOffset === this.runEnd + pending.byteLength) {
+      this.runEnd = line.byteOffset + line.byteLength;
+    } else {
+      this.flushRun();
+      if (pending) {
+        this.chunks.push(pending);
+      }
+      this.runBuffer = line.buffer;
+      this.runStart = line.byteOffset;
+      this.runEnd = line.byteOffset + line.byteLength;
+    }
+    this.pendingLineBreak = lineBreak;
+  }
+  // A part ended by the end of the message has no boundary to own its final line
+  // break, so there it stays content
+  finalize(boundaryEnded = false) {
+    const pending = this.pendingLineBreak;
+    if (!boundaryEnded && pending) {
+      if (this.continuesRun(pending)) {
+        this.runEnd += pending.byteLength;
+      } else {
+        this.flushRun();
+        this.chunks.push(pending);
+      }
+    }
+    this.flushRun();
+    return blobToArrayBuffer(new Blob(this.chunks, { type: "application/octet-stream" }));
+  }
+};
+
+// node_modules/postal-mime/dist/esm/chunk-writer.js
+var ChunkWriter = class {
+  constructor(maxChunkSize = 100 * 1024) {
+    this.maxChunkSize = maxChunkSize;
+    this.buffer = null;
+    this.bufferPos = 0;
+    this.chunks = [];
+  }
+  writeByte(byte) {
+    if (!this.buffer || this.bufferPos >= this.buffer.length) {
+      this.flush();
+      this.buffer ??= new Uint8Array(this.maxChunkSize);
+    }
+    this.buffer[this.bufferPos++] = byte;
+  }
+  // Copied in runs rather than a byte at a time
+  writeBytes(bytes, start = 0, end = bytes.length) {
+    while (start < end) {
+      if (!this.buffer || this.bufferPos >= this.buffer.length) {
+        this.flush();
+        this.buffer ??= new Uint8Array(this.maxChunkSize);
+      }
+      const count = Math.min(end - start, this.buffer.length - this.bufferPos);
+      this.buffer.set(bytes.subarray(start, start + count), this.bufferPos);
+      this.bufferPos += count;
+      start += count;
+    }
+  }
+  /**
+   * Keeps a buffer the caller hands over and will not touch again. A large one is kept as
+   * a chunk of its own instead of being copied, a small one is copied like any other write.
+   */
+  append(bytes) {
+    if (bytes.length >= this.maxChunkSize / 2) {
+      this.flush();
+      this.chunks.push(bytes);
+    } else {
+      this.writeBytes(bytes);
+    }
+  }
+  flush() {
+    if (this.buffer && this.bufferPos) {
+      this.chunks.push(this.buffer.slice(0, this.bufferPos));
+      this.bufferPos = 0;
+    }
+  }
+  finalize() {
+    this.flush();
+    return blobToArrayBuffer(new Blob(this.chunks, { type: "application/octet-stream" }));
+  }
+};
+
+// node_modules/postal-mime/dist/esm/base64-decoder.js
+var Base64Decoder = class {
+  constructor(opts) {
+    opts = opts || {};
+    this.decoder = opts.decoder || new TextDecoder();
+    this.maxChunkSize = 100 * 1024;
+    this.output = new ChunkWriter();
+    this.remainder = "";
+  }
+  pushChunk(base64Str) {
+    if (base64Str.length) {
+      this.output.append(new Uint8Array(decodeBase64(base64Str)));
+    }
+  }
+  flushRemainder() {
+    this.pushChunk(this.remainder);
+    this.remainder = "";
+  }
+  update(buffer) {
+    let str = this.decoder.decode(buffer).replace(/[^a-zA-Z0-9+/=]+/g, "");
+    let start = 0;
+    let end;
+    while ((end = str.indexOf("=", start)) >= 0) {
+      this.remainder += str.substring(start, end);
+      this.flushRemainder();
+      start = end + 1;
+    }
+    this.remainder += str.substring(start);
+    if (this.remainder.length >= this.maxChunkSize) {
+      const alignedLength = Math.floor(this.remainder.length / 4) * 4;
+      this.pushChunk(this.remainder.substring(0, alignedLength));
+      this.remainder = this.remainder.substring(alignedLength);
+    }
+  }
+  finalize() {
+    this.flushRemainder();
+    return this.output.finalize();
+  }
+};
+
+// node_modules/postal-mime/dist/esm/qp-decoder.js
+var CHR_EQUALS = 61;
+var QPDecoder = class {
+  constructor() {
+    this.output = new ChunkWriter();
+    this.pendingLineBreak = null;
+  }
+  writeLineBreak() {
+    if (this.pendingLineBreak) {
+      this.output.writeBytes(this.pendingLineBreak);
+    }
+  }
+  // Quoted-printable source is 7 bit by definition, so it is decoded byte by byte and
+  // the result is handed on as bytes. Running the body charset over the encoded source
+  // instead corrupted every part whose charset was not ASCII compatible: the same
+  // content that decoded correctly in base64 came out as mojibake in quoted-printable.
+  //
+  // As in PassThroughDecoder, a hard line break is only written once the next line
+  // arrives, so the CRLF that belongs to a following boundary is not decoded as content,
+  // and the break written is the one the line came with.
+  update(line, lineBreak) {
+    this.writeLineBreak();
+    let len = line.length;
+    while (len > 0 && isWsp(line[len - 1])) {
+      len--;
+    }
+    const softBreak = len > 0 && line[len - 1] === CHR_EQUALS;
+    if (softBreak) {
+      len--;
+    }
+    let literalStart = 0;
+    for (let i = 0; i < len; i++) {
+      if (line[i] !== CHR_EQUALS || i + 2 >= len) {
+        continue;
+      }
+      const high = hexNibble(line[i + 1]);
+      const low = hexNibble(line[i + 2]);
+      if (high < 0 || low < 0) {
+        continue;
+      }
+      this.output.writeBytes(line, literalStart, i);
+      this.output.writeByte(high << 4 | low);
+      i += 2;
+      literalStart = i + 1;
+    }
+    this.output.writeBytes(line, literalStart, len);
+    this.pendingLineBreak = softBreak ? null : lineBreak;
+  }
+  // see PassThroughDecoder.finalize
+  finalize(boundaryEnded = false) {
+    if (!boundaryEnded) {
+      this.writeLineBreak();
+    }
+    return this.output.finalize();
+  }
+};
+
+// node_modules/postal-mime/dist/esm/errors.js
+var ERROR_TYPES = {
+  EINVALIDOPTION: TypeError,
+  EINVALIDINPUT: TypeError,
+  EPARSERREUSED: Error,
+  EMAXNESTINGDEPTH: Error,
+  EMAXHEADERSIZE: Error,
+  EMAXPARTCOUNT: Error,
+  EMAXFORWARDEDADDRESSES: Error
+};
+function createError(code, message) {
+  const error = new ERROR_TYPES[code](message);
+  error.code = code;
+  return error;
+}
+
+// node_modules/postal-mime/dist/esm/mime-node.js
+var headerDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+var FLOWED_JOIN_INTERVAL = 4096;
+var HEADER_LINE_MIN_COST = 64;
+var trimWsp = (str) => {
+  let start = 0;
+  let end = str.length;
+  while (start < end && isWsp(str.charCodeAt(start))) {
+    start++;
+  }
+  while (end > start && isWsp(str.charCodeAt(end - 1))) {
+    end--;
+  }
+  return str.slice(start, end);
+};
+var FIELD_START = /^(?:From |[!-9;-~]*[ \t]*:)/;
+var CONTENT_HEADERS = /* @__PURE__ */ new Set([
+  "content-type",
+  "content-transfer-encoding",
+  "content-disposition",
+  "content-id",
+  "content-description"
+]);
+var MimeNode = class {
+  constructor(options) {
+    this.options = options;
+    this.postalMime = options.postalMime;
+    const limits = this.postalMime.limits;
+    this.postalMime.counters.partCount++;
+    if (this.postalMime.counters.partCount > limits.maxPartCount) {
+      throw createError("EMAXPARTCOUNT", `Maximum MIME part count of ${limits.maxPartCount} parts exceeded`);
+    }
+    this.childNodes = [];
+    this.finalizedChildCount = 0;
+    if (options.parentNode) {
+      this.parentNode = options.parentNode;
+      this.depth = this.parentNode.depth + 1;
+      if (this.depth > limits.maxNestingDepth) {
+        throw createError("EMAXNESTINGDEPTH", `Maximum MIME nesting depth of ${limits.maxNestingDepth} levels exceeded`);
+      }
+      options.parentNode.childNodes.push(this);
+    } else {
+      this.depth = 0;
+    }
+    this.state = "header";
+    this.headerLines = [];
+    const parentMultipartType = options.parentMultipartType || null;
+    const defaultContentType = parentMultipartType === "digest" ? "message/rfc822" : "text/plain";
+    this.contentType = {
+      value: defaultContentType,
+      parsed: { value: defaultContentType, params: {} },
+      multipart: false
+    };
+    this.contentTransferEncoding = {
+      value: "8bit",
+      encoding: ""
+    };
+    this.contentDisposition = {
+      value: "",
+      parsed: { value: "", params: {} }
+    };
+    this.headers = [];
+    this.rawHeaderLines = [];
+    this.contentDecoder = null;
+    this.content = null;
+  }
+  // `transferEncoding` is the lowercased token of the header, see processHeaders. It is
+  // matched whole: `x-base64` or `7bit-base64` is no encoding Python or mailparser
+  // decode, and decoding it here rendered as markup a body every other reader keeps as
+  // inert base64
+  setupContentDecoder(transferEncoding) {
+    if (transferEncoding === "base64") {
+      this.contentDecoder = new Base64Decoder();
+    } else if (transferEncoding === "quoted-printable") {
+      this.contentDecoder = new QPDecoder();
+    } else {
+      this.contentDecoder = new PassThroughDecoder();
+    }
+  }
+  // `boundaryEnded` tells that the part was ended by a multipart boundary, which owns
+  // the line break after the last line of the part (RFC 2046 5.1.1)
+  async finalize(boundaryEnded = false) {
+    if (this.state === "finished") {
+      return;
+    }
+    if (this.state === "header") {
+      this.endHeaders();
+    }
+    this.postalMime.boundaries.remove(this);
+    await this.finalizeChildNodes(boundaryEnded);
+    this.content = this.contentDecoder ? await this.contentDecoder.finalize(boundaryEnded) : null;
+    this.contentDecoder = null;
+    this.state = "finished";
+  }
+  async finalizeChildNodes(boundaryEnded = false) {
+    while (this.finalizedChildCount < this.childNodes.length) {
+      await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded);
+    }
+  }
+  // Strip RFC 822 comments (parenthesized text) from structured header values.
+  //
+  // Inside an unquoted parameter value a parenthesis that continues the current token is
+  // content, because `filename=Invoice(1).pdf` is a filename and not a token followed by
+  // a comment, and deleting the parens silently renames the attachment.
+  stripComments(str) {
+    let result = "";
+    let depth = 0;
+    let escaped = false;
+    let inQuote = false;
+    let commentStart = -1;
+    let inParameterValue = false;
+    let runStart = 0;
+    const drop = (i) => {
+      result += str.slice(runStart, i);
+      runStart = i + 1;
+    };
+    let keptAny = false;
+    let endsWithWsp = false;
+    const keep = (i) => {
+      keptAny = true;
+      endsWithWsp = isWsp(str.charCodeAt(i));
+    };
+    const opensComment = () => !inParameterValue || !keptAny || endsWithWsp;
+    for (let i = 0; i < str.length; i++) {
+      const chr = str.charAt(i);
+      if (escaped) {
+        escaped = false;
+      } else if (chr === "\\") {
+        escaped = true;
+      } else if (chr === '"' && depth === 0) {
+        inQuote = !inQuote;
+      } else if (!inQuote) {
+        if (chr === "(" && opensComment()) {
+          if (depth === 0) {
+            commentStart = i;
+          }
+          depth++;
+          drop(i);
+          continue;
+        }
+        if (chr === ")" && depth > 0) {
+          depth--;
+          drop(i);
+          continue;
+        }
+        if (depth === 0) {
+          if (chr === "=") {
+            inParameterValue = true;
+          } else if (chr === ";") {
+            inParameterValue = false;
+          }
+        }
+      }
+      if (depth === 0) {
+        keep(i);
+      } else {
+        drop(i);
+      }
+    }
+    if (depth === 0) {
+      return result + str.slice(runStart);
+    }
+    return str.indexOf(";", commentStart) < 0 ? result + str.slice(runStart) : str;
+  }
+  parseStructuredHeader(str) {
+    str = this.stripComments(str);
+    let response = {
+      value: "",
+      params: {}
+    };
+    let key = false;
+    let value = "";
+    let stage = "value";
+    let pendingSpace = "";
+    let quoteClosed = false;
+    let quote = false;
+    let escaped = false;
+    let chr;
+    const flushSpace = () => {
+      if (value.length) {
+        value += pendingSpace;
+      }
+      pendingSpace = "";
+    };
+    let runStart = -1;
+    const closeRun = (end) => {
+      if (runStart >= 0) {
+        value += str.slice(runStart, end);
+        runStart = -1;
+      }
+    };
+    const addChr = (i) => {
+      if (runStart < 0) {
+        flushSpace();
+        runStart = i;
+      }
+    };
+    const takeValue = () => {
+      const result = value;
+      value = "";
+      pendingSpace = "";
+      quoteClosed = false;
+      return result;
+    };
+    const storeParam = (name, result) => {
+      if (name && !Object.prototype.hasOwnProperty.call(response.params, name)) {
+        response.params[name] = result;
+      }
+    };
+    const storeValue = () => {
+      const result = takeValue();
+      if (key === false) {
+        response.value = result;
+      } else {
+        storeParam(key, result);
+      }
+    };
+    const storeEmptyKey = () => {
+      storeParam(takeValue().trim().toLowerCase(), "");
+    };
+    for (let i = 0, len = str.length; i < len; i++) {
+      chr = str.charAt(i);
+      switch (stage) {
+        case "key":
+          if (chr === "=") {
+            closeRun(i);
+            key = takeValue().trim().toLowerCase();
+            stage = "value";
+            break;
+          }
+          if (chr === ";") {
+            closeRun(i);
+            storeEmptyKey();
+            break;
+          }
+          if (runStart < 0) {
+            runStart = i;
+          }
+          break;
+        case "value":
+          if (quoteClosed && chr !== ";") {
+            escaped = false;
+            break;
+          }
+          if (escaped) {
+            addChr(i);
+          } else if (quote && chr === "\\") {
+            closeRun(i);
+            escaped = true;
+            continue;
+          } else if (quote && chr === quote) {
+            closeRun(i);
+            quote = false;
+            quoteClosed = true;
+          } else if (!quote && chr === '"') {
+            closeRun(i);
+            quote = chr;
+            flushSpace();
+          } else if (!quote && chr === ";") {
+            closeRun(i);
+            storeValue();
+            stage = "key";
+          } else if (!quote && (chr === " " || chr === "	")) {
+            closeRun(i);
+            pendingSpace += chr;
+          } else {
+            addChr(i);
+          }
+          escaped = false;
+          break;
+      }
+    }
+    closeRun(str.length);
+    if (stage === "value") {
+      storeValue();
+    } else {
+      storeEmptyKey();
+    }
+    if (response.value) {
+      response.value = response.value.toLowerCase();
+    }
+    decodeParameterValueContinuations(response);
+    return response;
+  }
+  // Unfolds format=flowed text (RFC 3676 4.1). A line is read as its quote marks, one
+  // space of stuffing and its content, in that order, and a line whose content ends in a
+  // space is flowed: the next line of the same quote depth continues its paragraph. The
+  // paragraph ends at a fixed line, at a change of quote depth and at the signature
+  // separator, which is neither flowed nor fixed. Joining a quoted paragraph used to
+  // leave the quote marks of the continuation lines inside the text, so a quoted reply
+  // read `> one > two` instead of `> one two`.
+  //
+  // The quote marks and stuffing of the first line of a paragraph are kept as they were
+  // written, so a fixed quoted line comes out exactly as it went in. An unquoted stuffed
+  // line loses its stuffing, which is all the stuffing is for.
+  decodeFlowedText(str, delSp) {
+    const chunks = [];
+    let parts = [];
+    let flowed = false;
+    let depth = 0;
+    for (let lineStart = 0; lineStart <= str.length; ) {
+      let lineEnd = str.indexOf("\n", lineStart);
+      if (lineEnd < 0) {
+        lineEnd = str.length;
+      }
+      const line = str.slice(lineStart, lineEnd);
+      let quoteDepth = 0;
+      while (line.charCodeAt(quoteDepth) === 62) {
+        quoteDepth++;
+      }
+      const contentStart = line.charCodeAt(quoteDepth) === 32 ? quoteDepth + 1 : quoteDepth;
+      const content = line.slice(contentStart);
+      const isSignature = content === "-- ";
+      if (flowed && quoteDepth === depth && !isSignature) {
+        if (delSp) {
+          const last = parts[parts.length - 1];
+          parts[parts.length - 1] = last.slice(0, -1);
+        }
+        parts.push(content);
+      } else {
+        if (lineStart) {
+          parts.push("\n");
+        }
+        parts.push(quoteDepth ? line : content);
+      }
+      flowed = !isSignature && content.endsWith(" ");
+      depth = quoteDepth;
+      if (parts.length >= FLOWED_JOIN_INTERVAL) {
+        const last = parts.pop();
+        chunks.push(parts.join(""));
+        parts = [last];
+      }
+      lineStart = lineEnd + 1;
+    }
+    chunks.push(parts.join(""));
+    return chunks.join("");
+  }
+  getTextContent() {
+    if (!this.content) {
+      return "";
+    }
+    let str = decodeText(this.content, this.contentType.parsed.params.charset, this.contentType.parsed.value === "text/html").replace(/\r\n/g, "\n");
+    if (this.contentType.parsed.value === "text/plain" && /^flowed$/i.test(this.contentType.parsed.params.format)) {
+      str = this.decodeFlowedText(str, /^yes$/i.test(this.contentType.parsed.params.delsp));
+    }
+    return str;
+  }
+  processHeaders() {
+    let foldedLines = [];
+    for (let line of this.headerLines) {
+      if (foldedLines.length && /^[ \t]/.test(line)) {
+        foldedLines[foldedLines.length - 1].push(line);
+      } else {
+        foldedLines.push([line]);
+      }
+    }
+    let seenContentHeaders = /* @__PURE__ */ new Set();
+    for (let parts of foldedLines) {
+      let rawLine = parts.join("\n");
+      let sep = rawLine.indexOf(":");
+      let rawKey = sep < 0 ? rawLine : rawLine.slice(0, sep);
+      this.rawHeaderLines.push({
+        key: rawKey.toLowerCase(),
+        line: rawLine
+      });
+      let unfoldedLine = parts.join("");
+      sep = unfoldedLine.indexOf(":");
+      let key = sep < 0 ? unfoldedLine : unfoldedLine.slice(0, sep);
+      let value = sep < 0 ? "" : trimWsp(foldLineBreaks(unfoldedLine.slice(sep + 1)));
+      this.headers.push({ key: key.toLowerCase(), originalKey: key, value });
+      const lowerKey = key.toLowerCase();
+      if (CONTENT_HEADERS.has(lowerKey) && !seenContentHeaders.has(lowerKey)) {
+        seenContentHeaders.add(lowerKey);
+        switch (lowerKey) {
+          case "content-type":
+            this.contentType.value = value;
+            break;
+          case "content-transfer-encoding":
+            this.contentTransferEncoding.value = value;
+            break;
+          case "content-disposition":
+            this.contentDisposition.value = value;
+            break;
+          case "content-id":
+            this.contentId = value;
+            break;
+          case "content-description":
+            this.contentDescription = value;
+            break;
+        }
+      }
+    }
+    this.contentType.parsed = this.parseStructuredHeader(this.contentType.value);
+    this.contentType.multipart = /^multipart\//i.test(this.contentType.parsed.value) ? this.contentType.parsed.value.slice(this.contentType.parsed.value.indexOf("/") + 1) : false;
+    let boundary = this.contentType.multipart ? (this.contentType.parsed.params.boundary || "").trimEnd() : "";
+    if (/[^\x00-\x7f]/.test(boundary)) {
+      boundary = "";
+    }
+    if (this.contentType.multipart && !boundary) {
+      this.contentType.parsed.value = "text/plain";
+      this.contentType.multipart = false;
+    }
+    if (this.contentType.multipart) {
+      this.postalMime.boundaries.push(boundary, this);
+    }
+    this.contentDisposition.parsed = this.parseStructuredHeader(this.contentDisposition.value);
+    const disposition = this.contentDisposition.parsed.value;
+    const dispositionEnd = disposition.search(/[ \t]/);
+    if (dispositionEnd >= 0) {
+      this.contentDisposition.parsed.value = disposition.slice(0, dispositionEnd);
+    }
+    this.contentTransferEncoding.encoding = (this.stripComments(this.contentTransferEncoding.value).toLowerCase().match(/^[ \t]*([\w-]+)/) || ["", ""])[1];
+    this.setupContentDecoder(this.contentTransferEncoding.encoding);
+    this.headerLines = [];
+  }
+  // Ends the header section and sets up the body
+  endHeaders() {
+    this.state = "body";
+    this.processHeaders();
+  }
+  // Returns true when the line was not consumed: the headers ended with the line before
+  // it, and the parser has to read it again, since the boundary this part declares was
+  // not known yet when the line was checked for one
+  feed(line, lineBreak) {
+    switch (this.state) {
+      case "header": {
+        if (!line.length) {
+          this.endHeaders();
+          return false;
+        }
+        this.postalMime.counters.headerSize += Math.max(line.length, HEADER_LINE_MIN_COST);
+        const maxHeadersSize = this.postalMime.limits.maxHeadersSize;
+        if (this.postalMime.counters.headerSize > maxHeadersSize) {
+          throw createError("EMAXHEADERSIZE", `Maximum header size of ${maxHeadersSize} bytes exceeded`);
+        }
+        const text = decodeUtf8OrWindows1252(line, headerDecoder);
+        if (!isWsp(line[0]) && !FIELD_START.test(text)) {
+          this.endHeaders();
+          return true;
+        }
+        this.headerLines.push(text);
+        break;
+      }
+      case "body":
+        if (this.contentDecoder) {
+          this.contentDecoder.update(line, lineBreak);
+        }
+        break;
+    }
+    return false;
+  }
+};
+
+// node_modules/postal-mime/dist/esm/boundary-stack.js
+var keyDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+var BoundaryStack = class {
+  constructor() {
+    this.byValue = /* @__PURE__ */ new Map();
+    this.byNode = /* @__PURE__ */ new Map();
+    this.lengths = /* @__PURE__ */ new Map();
+    this.nextOrder = 0;
+  }
+  get size() {
+    return this.byNode.size;
+  }
+  /** Registers the boundary of a multipart node, which must be ASCII and not end in whitespace */
+  push(value, node) {
+    const boundary = { value, node, order: this.nextOrder++ };
+    const list = this.byValue.get(value);
+    if (list) {
+      list.push(boundary);
+    } else {
+      this.byValue.set(value, [boundary]);
+    }
+    this.byNode.set(node, boundary);
+    this.lengths.set(value.length, (this.lengths.get(value.length) || 0) + 1);
+  }
+  /** Removes the boundary of a node, if it registered one */
+  remove(node) {
+    const boundary = this.byNode.get(node);
+    if (!boundary) {
+      return;
+    }
+    this.byNode.delete(node);
+    const list = this.byValue.get(boundary.value);
+    if (list.length === 1) {
+      this.byValue.delete(boundary.value);
+    } else {
+      list.splice(list.indexOf(boundary), 1);
+    }
+    const count = this.lengths.get(boundary.value.length) - 1;
+    if (count) {
+      this.lengths.set(boundary.value.length, count);
+    } else {
+      this.lengths.delete(boundary.value.length);
+    }
+  }
+  /**
+   * Finds the boundary a line delimits or terminates: `--` and the boundary, optionally
+   * `--`, then optional whitespace (RFC 2046 5.1.1). When the line matches more than one
+   * open boundary, the outermost wins: a boundary may not appear inside the parts it
+   * delimits, and when a nested multipart declares the boundary of an ancestor anyway, or
+   * one that the ancestor's terminator matches, the ancestor's delimiter is the one every
+   * other parser reads the line as. Reading it as the nested one instead gave the nested
+   * multipart parts, and an attachment after the ancestor's terminator, that Python and
+   * Go leave in the epilogue.
+   */
+  match(line) {
+    if (!this.byNode.size || line.length <= 2 || line[0] !== 45 || line[1] !== 45) {
+      return null;
+    }
+    let end = line.length;
+    while (end > 2 && isWsp(line[end - 1])) {
+      end--;
+    }
+    const delimiter = this.find(line, end);
+    const terminator = end - 2 >= 2 && line[end - 1] === 45 && line[end - 2] === 45 ? this.find(line, end - 2) : null;
+    if (terminator && (!delimiter || terminator.order < delimiter.order)) {
+      return { node: terminator.node, isTerminator: true };
+    }
+    return delimiter ? { node: delimiter.node, isTerminator: false } : null;
+  }
+  // the outermost open boundary equal to line[2..end]
+  find(line, end) {
+    if (!this.lengths.has(end - 2)) {
+      return null;
+    }
+    const list = this.byValue.get(keyDecoder.decode(line.subarray(2, end)));
+    return list ? list[0] : null;
+  }
+};
+
+// node_modules/postal-mime/dist/esm/html-entities.js
+var htmlEntities = {
+  "&AElig": "\xC6",
+  "&AElig;": "\xC6",
+  "&AMP": "&",
+  "&AMP;": "&",
+  "&Aacute": "\xC1",
+  "&Aacute;": "\xC1",
+  "&Abreve;": "\u0102",
+  "&Acirc": "\xC2",
+  "&Acirc;": "\xC2",
+  "&Acy;": "\u0410",
+  "&Afr;": "\u{1D504}",
+  "&Agrave": "\xC0",
+  "&Agrave;": "\xC0",
+  "&Alpha;": "\u0391",
+  "&Amacr;": "\u0100",
+  "&And;": "\u2A53",
+  "&Aogon;": "\u0104",
+  "&Aopf;": "\u{1D538}",
+  "&ApplyFunction;": "\u2061",
+  "&Aring": "\xC5",
+  "&Aring;": "\xC5",
+  "&Ascr;": "\u{1D49C}",
+  "&Assign;": "\u2254",
+  "&Atilde": "\xC3",
+  "&Atilde;": "\xC3",
+  "&Auml": "\xC4",
+  "&Auml;": "\xC4",
+  "&Backslash;": "\u2216",
+  "&Barv;": "\u2AE7",
+  "&Barwed;": "\u2306",
+  "&Bcy;": "\u0411",
+  "&Because;": "\u2235",
+  "&Bernoullis;": "\u212C",
+  "&Beta;": "\u0392",
+  "&Bfr;": "\u{1D505}",
+  "&Bopf;": "\u{1D539}",
+  "&Breve;": "\u02D8",
+  "&Bscr;": "\u212C",
+  "&Bumpeq;": "\u224E",
+  "&CHcy;": "\u0427",
+  "&COPY": "\xA9",
+  "&COPY;": "\xA9",
+  "&Cacute;": "\u0106",
+  "&Cap;": "\u22D2",
+  "&CapitalDifferentialD;": "\u2145",
+  "&Cayleys;": "\u212D",
+  "&Ccaron;": "\u010C",
+  "&Ccedil": "\xC7",
+  "&Ccedil;": "\xC7",
+  "&Ccirc;": "\u0108",
+  "&Cconint;": "\u2230",
+  "&Cdot;": "\u010A",
+  "&Cedilla;": "\xB8",
+  "&CenterDot;": "\xB7",
+  "&Cfr;": "\u212D",
+  "&Chi;": "\u03A7",
+  "&CircleDot;": "\u2299",
+  "&CircleMinus;": "\u2296",
+  "&CirclePlus;": "\u2295",
+  "&CircleTimes;": "\u2297",
+  "&ClockwiseContourIntegral;": "\u2232",
+  "&CloseCurlyDoubleQuote;": "\u201D",
+  "&CloseCurlyQuote;": "\u2019",
+  "&Colon;": "\u2237",
+  "&Colone;": "\u2A74",
+  "&Congruent;": "\u2261",
+  "&Conint;": "\u222F",
+  "&ContourIntegral;": "\u222E",
+  "&Copf;": "\u2102",
+  "&Coproduct;": "\u2210",
+  "&CounterClockwiseContourIntegral;": "\u2233",
+  "&Cross;": "\u2A2F",
+  "&Cscr;": "\u{1D49E}",
+  "&Cup;": "\u22D3",
+  "&CupCap;": "\u224D",
+  "&DD;": "\u2145",
+  "&DDotrahd;": "\u2911",
+  "&DJcy;": "\u0402",
+  "&DScy;": "\u0405",
+  "&DZcy;": "\u040F",
+  "&Dagger;": "\u2021",
+  "&Darr;": "\u21A1",
+  "&Dashv;": "\u2AE4",
+  "&Dcaron;": "\u010E",
+  "&Dcy;": "\u0414",
+  "&Del;": "\u2207",
+  "&Delta;": "\u0394",
+  "&Dfr;": "\u{1D507}",
+  "&DiacriticalAcute;": "\xB4",
+  "&DiacriticalDot;": "\u02D9",
+  "&DiacriticalDoubleAcute;": "\u02DD",
+  "&DiacriticalGrave;": "`",
+  "&DiacriticalTilde;": "\u02DC",
+  "&Diamond;": "\u22C4",
+  "&DifferentialD;": "\u2146",
+  "&Dopf;": "\u{1D53B}",
+  "&Dot;": "\xA8",
+  "&DotDot;": "\u20DC",
+  "&DotEqual;": "\u2250",
+  "&DoubleContourIntegral;": "\u222F",
+  "&DoubleDot;": "\xA8",
+  "&DoubleDownArrow;": "\u21D3",
+  "&DoubleLeftArrow;": "\u21D0",
+  "&DoubleLeftRightArrow;": "\u21D4",
+  "&DoubleLeftTee;": "\u2AE4",
+  "&DoubleLongLeftArrow;": "\u27F8",
+  "&DoubleLongLeftRightArrow;": "\u27FA",
+  "&DoubleLongRightArrow;": "\u27F9",
+  "&DoubleRightArrow;": "\u21D2",
+  "&DoubleRightTee;": "\u22A8",
+  "&DoubleUpArrow;": "\u21D1",
+  "&DoubleUpDownArrow;": "\u21D5",
+  "&DoubleVerticalBar;": "\u2225",
+  "&DownArrow;": "\u2193",
+  "&DownArrowBar;": "\u2913",
+  "&DownArrowUpArrow;": "\u21F5",
+  "&DownBreve;": "\u0311",
+  "&DownLeftRightVector;": "\u2950",
+  "&DownLeftTeeVector;": "\u295E",
+  "&DownLeftVector;": "\u21BD",
+  "&DownLeftVectorBar;": "\u2956",
+  "&DownRightTeeVector;": "\u295F",
+  "&DownRightVector;": "\u21C1",
+  "&DownRightVectorBar;": "\u2957",
+  "&DownTee;": "\u22A4",
+  "&DownTeeArrow;": "\u21A7",
+  "&Downarrow;": "\u21D3",
+  "&Dscr;": "\u{1D49F}",
+  "&Dstrok;": "\u0110",
+  "&ENG;": "\u014A",
+  "&ETH": "\xD0",
+  "&ETH;": "\xD0",
+  "&Eacute": "\xC9",
+  "&Eacute;": "\xC9",
+  "&Ecaron;": "\u011A",
+  "&Ecirc": "\xCA",
+  "&Ecirc;": "\xCA",
+  "&Ecy;": "\u042D",
+  "&Edot;": "\u0116",
+  "&Efr;": "\u{1D508}",
+  "&Egrave": "\xC8",
+  "&Egrave;": "\xC8",
+  "&Element;": "\u2208",
+  "&Emacr;": "\u0112",
+  "&EmptySmallSquare;": "\u25FB",
+  "&EmptyVerySmallSquare;": "\u25AB",
+  "&Eogon;": "\u0118",
+  "&Eopf;": "\u{1D53C}",
+  "&Epsilon;": "\u0395",
+  "&Equal;": "\u2A75",
+  "&EqualTilde;": "\u2242",
+  "&Equilibrium;": "\u21CC",
+  "&Escr;": "\u2130",
+  "&Esim;": "\u2A73",
+  "&Eta;": "\u0397",
+  "&Euml": "\xCB",
+  "&Euml;": "\xCB",
+  "&Exists;": "\u2203",
+  "&ExponentialE;": "\u2147",
+  "&Fcy;": "\u0424",
+  "&Ffr;": "\u{1D509}",
+  "&FilledSmallSquare;": "\u25FC",
+  "&FilledVerySmallSquare;": "\u25AA",
+  "&Fopf;": "\u{1D53D}",
+  "&ForAll;": "\u2200",
+  "&Fouriertrf;": "\u2131",
+  "&Fscr;": "\u2131",
+  "&GJcy;": "\u0403",
+  "&GT": ">",
+  "&GT;": ">",
+  "&Gamma;": "\u0393",
+  "&Gammad;": "\u03DC",
+  "&Gbreve;": "\u011E",
+  "&Gcedil;": "\u0122",
+  "&Gcirc;": "\u011C",
+  "&Gcy;": "\u0413",
+  "&Gdot;": "\u0120",
+  "&Gfr;": "\u{1D50A}",
+  "&Gg;": "\u22D9",
+  "&Gopf;": "\u{1D53E}",
+  "&GreaterEqual;": "\u2265",
+  "&GreaterEqualLess;": "\u22DB",
+  "&GreaterFullEqual;": "\u2267",
+  "&GreaterGreater;": "\u2AA2",
+  "&GreaterLess;": "\u2277",
+  "&GreaterSlantEqual;": "\u2A7E",
+  "&GreaterTilde;": "\u2273",
+  "&Gscr;": "\u{1D4A2}",
+  "&Gt;": "\u226B",
+  "&HARDcy;": "\u042A",
+  "&Hacek;": "\u02C7",
+  "&Hat;": "^",
+  "&Hcirc;": "\u0124",
+  "&Hfr;": "\u210C",
+  "&HilbertSpace;": "\u210B",
+  "&Hopf;": "\u210D",
+  "&HorizontalLine;": "\u2500",
+  "&Hscr;": "\u210B",
+  "&Hstrok;": "\u0126",
+  "&HumpDownHump;": "\u224E",
+  "&HumpEqual;": "\u224F",
+  "&IEcy;": "\u0415",
+  "&IJlig;": "\u0132",
+  "&IOcy;": "\u0401",
+  "&Iacute": "\xCD",
+  "&Iacute;": "\xCD",
+  "&Icirc": "\xCE",
+  "&Icirc;": "\xCE",
+  "&Icy;": "\u0418",
+  "&Idot;": "\u0130",
+  "&Ifr;": "\u2111",
+  "&Igrave": "\xCC",
+  "&Igrave;": "\xCC",
+  "&Im;": "\u2111",
+  "&Imacr;": "\u012A",
+  "&ImaginaryI;": "\u2148",
+  "&Implies;": "\u21D2",
+  "&Int;": "\u222C",
+  "&Integral;": "\u222B",
+  "&Intersection;": "\u22C2",
+  "&InvisibleComma;": "\u2063",
+  "&InvisibleTimes;": "\u2062",
+  "&Iogon;": "\u012E",
+  "&Iopf;": "\u{1D540}",
+  "&Iota;": "\u0399",
+  "&Iscr;": "\u2110",
+  "&Itilde;": "\u0128",
+  "&Iukcy;": "\u0406",
+  "&Iuml": "\xCF",
+  "&Iuml;": "\xCF",
+  "&Jcirc;": "\u0134",
+  "&Jcy;": "\u0419",
+  "&Jfr;": "\u{1D50D}",
+  "&Jopf;": "\u{1D541}",
+  "&Jscr;": "\u{1D4A5}",
+  "&Jsercy;": "\u0408",
+  "&Jukcy;": "\u0404",
+  "&KHcy;": "\u0425",
+  "&KJcy;": "\u040C",
+  "&Kappa;": "\u039A",
+  "&Kcedil;": "\u0136",
+  "&Kcy;": "\u041A",
+  "&Kfr;": "\u{1D50E}",
+  "&Kopf;": "\u{1D542}",
+  "&Kscr;": "\u{1D4A6}",
+  "&LJcy;": "\u0409",
+  "&LT": "<",
+  "&LT;": "<",
+  "&Lacute;": "\u0139",
+  "&Lambda;": "\u039B",
+  "&Lang;": "\u27EA",
+  "&Laplacetrf;": "\u2112",
+  "&Larr;": "\u219E",
+  "&Lcaron;": "\u013D",
+  "&Lcedil;": "\u013B",
+  "&Lcy;": "\u041B",
+  "&LeftAngleBracket;": "\u27E8",
+  "&LeftArrow;": "\u2190",
+  "&LeftArrowBar;": "\u21E4",
+  "&LeftArrowRightArrow;": "\u21C6",
+  "&LeftCeiling;": "\u2308",
+  "&LeftDoubleBracket;": "\u27E6",
+  "&LeftDownTeeVector;": "\u2961",
+  "&LeftDownVector;": "\u21C3",
+  "&LeftDownVectorBar;": "\u2959",
+  "&LeftFloor;": "\u230A",
+  "&LeftRightArrow;": "\u2194",
+  "&LeftRightVector;": "\u294E",
+  "&LeftTee;": "\u22A3",
+  "&LeftTeeArrow;": "\u21A4",
+  "&LeftTeeVector;": "\u295A",
+  "&LeftTriangle;": "\u22B2",
+  "&LeftTriangleBar;": "\u29CF",
+  "&LeftTriangleEqual;": "\u22B4",
+  "&LeftUpDownVector;": "\u2951",
+  "&LeftUpTeeVector;": "\u2960",
+  "&LeftUpVector;": "\u21BF",
+  "&LeftUpVectorBar;": "\u2958",
+  "&LeftVector;": "\u21BC",
+  "&LeftVectorBar;": "\u2952",
+  "&Leftarrow;": "\u21D0",
+  "&Leftrightarrow;": "\u21D4",
+  "&LessEqualGreater;": "\u22DA",
+  "&LessFullEqual;": "\u2266",
+  "&LessGreater;": "\u2276",
+  "&LessLess;": "\u2AA1",
+  "&LessSlantEqual;": "\u2A7D",
+  "&LessTilde;": "\u2272",
+  "&Lfr;": "\u{1D50F}",
+  "&Ll;": "\u22D8",
+  "&Lleftarrow;": "\u21DA",
+  "&Lmidot;": "\u013F",
+  "&LongLeftArrow;": "\u27F5",
+  "&LongLeftRightArrow;": "\u27F7",
+  "&LongRightArrow;": "\u27F6",
+  "&Longleftarrow;": "\u27F8",
+  "&Longleftrightarrow;": "\u27FA",
+  "&Longrightarrow;": "\u27F9",
+  "&Lopf;": "\u{1D543}",
+  "&LowerLeftArrow;": "\u2199",
+  "&LowerRightArrow;": "\u2198",
+  "&Lscr;": "\u2112",
+  "&Lsh;": "\u21B0",
+  "&Lstrok;": "\u0141",
+  "&Lt;": "\u226A",
+  "&Map;": "\u2905",
+  "&Mcy;": "\u041C",
+  "&MediumSpace;": "\u205F",
+  "&Mellintrf;": "\u2133",
+  "&Mfr;": "\u{1D510}",
+  "&MinusPlus;": "\u2213",
+  "&Mopf;": "\u{1D544}",
+  "&Mscr;": "\u2133",
+  "&Mu;": "\u039C",
+  "&NJcy;": "\u040A",
+  "&Nacute;": "\u0143",
+  "&Ncaron;": "\u0147",
+  "&Ncedil;": "\u0145",
+  "&Ncy;": "\u041D",
+  "&NegativeMediumSpace;": "\u200B",
+  "&NegativeThickSpace;": "\u200B",
+  "&NegativeThinSpace;": "\u200B",
+  "&NegativeVeryThinSpace;": "\u200B",
+  "&NestedGreaterGreater;": "\u226B",
+  "&NestedLessLess;": "\u226A",
+  "&NewLine;": "\n",
+  "&Nfr;": "\u{1D511}",
+  "&NoBreak;": "\u2060",
+  "&NonBreakingSpace;": "\xA0",
+  "&Nopf;": "\u2115",
+  "&Not;": "\u2AEC",
+  "&NotCongruent;": "\u2262",
+  "&NotCupCap;": "\u226D",
+  "&NotDoubleVerticalBar;": "\u2226",
+  "&NotElement;": "\u2209",
+  "&NotEqual;": "\u2260",
+  "&NotEqualTilde;": "\u2242\u0338",
+  "&NotExists;": "\u2204",
+  "&NotGreater;": "\u226F",
+  "&NotGreaterEqual;": "\u2271",
+  "&NotGreaterFullEqual;": "\u2267\u0338",
+  "&NotGreaterGreater;": "\u226B\u0338",
+  "&NotGreaterLess;": "\u2279",
+  "&NotGreaterSlantEqual;": "\u2A7E\u0338",
+  "&NotGreaterTilde;": "\u2275",
+  "&NotHumpDownHump;": "\u224E\u0338",
+  "&NotHumpEqual;": "\u224F\u0338",
+  "&NotLeftTriangle;": "\u22EA",
+  "&NotLeftTriangleBar;": "\u29CF\u0338",
+  "&NotLeftTriangleEqual;": "\u22EC",
+  "&NotLess;": "\u226E",
+  "&NotLessEqual;": "\u2270",
+  "&NotLessGreater;": "\u2278",
+  "&NotLessLess;": "\u226A\u0338",
+  "&NotLessSlantEqual;": "\u2A7D\u0338",
+  "&NotLessTilde;": "\u2274",
+  "&NotNestedGreaterGreater;": "\u2AA2\u0338",
+  "&NotNestedLessLess;": "\u2AA1\u0338",
+  "&NotPrecedes;": "\u2280",
+  "&NotPrecedesEqual;": "\u2AAF\u0338",
+  "&NotPrecedesSlantEqual;": "\u22E0",
+  "&NotReverseElement;": "\u220C",
+  "&NotRightTriangle;": "\u22EB",
+  "&NotRightTriangleBar;": "\u29D0\u0338",
+  "&NotRightTriangleEqual;": "\u22ED",
+  "&NotSquareSubset;": "\u228F\u0338",
+  "&NotSquareSubsetEqual;": "\u22E2",
+  "&NotSquareSuperset;": "\u2290\u0338",
+  "&NotSquareSupersetEqual;": "\u22E3",
+  "&NotSubset;": "\u2282\u20D2",
+  "&NotSubsetEqual;": "\u2288",
+  "&NotSucceeds;": "\u2281",
+  "&NotSucceedsEqual;": "\u2AB0\u0338",
+  "&NotSucceedsSlantEqual;": "\u22E1",
+  "&NotSucceedsTilde;": "\u227F\u0338",
+  "&NotSuperset;": "\u2283\u20D2",
+  "&NotSupersetEqual;": "\u2289",
+  "&NotTilde;": "\u2241",
+  "&NotTildeEqual;": "\u2244",
+  "&NotTildeFullEqual;": "\u2247",
+  "&NotTildeTilde;": "\u2249",
+  "&NotVerticalBar;": "\u2224",
+  "&Nscr;": "\u{1D4A9}",
+  "&Ntilde": "\xD1",
+  "&Ntilde;": "\xD1",
+  "&Nu;": "\u039D",
+  "&OElig;": "\u0152",
+  "&Oacute": "\xD3",
+  "&Oacute;": "\xD3",
+  "&Ocirc": "\xD4",
+  "&Ocirc;": "\xD4",
+  "&Ocy;": "\u041E",
+  "&Odblac;": "\u0150",
+  "&Ofr;": "\u{1D512}",
+  "&Ograve": "\xD2",
+  "&Ograve;": "\xD2",
+  "&Omacr;": "\u014C",
+  "&Omega;": "\u03A9",
+  "&Omicron;": "\u039F",
+  "&Oopf;": "\u{1D546}",
+  "&OpenCurlyDoubleQuote;": "\u201C",
+  "&OpenCurlyQuote;": "\u2018",
+  "&Or;": "\u2A54",
+  "&Oscr;": "\u{1D4AA}",
+  "&Oslash": "\xD8",
+  "&Oslash;": "\xD8",
+  "&Otilde": "\xD5",
+  "&Otilde;": "\xD5",
+  "&Otimes;": "\u2A37",
+  "&Ouml": "\xD6",
+  "&Ouml;": "\xD6",
+  "&OverBar;": "\u203E",
+  "&OverBrace;": "\u23DE",
+  "&OverBracket;": "\u23B4",
+  "&OverParenthesis;": "\u23DC",
+  "&PartialD;": "\u2202",
+  "&Pcy;": "\u041F",
+  "&Pfr;": "\u{1D513}",
+  "&Phi;": "\u03A6",
+  "&Pi;": "\u03A0",
+  "&PlusMinus;": "\xB1",
+  "&Poincareplane;": "\u210C",
+  "&Popf;": "\u2119",
+  "&Pr;": "\u2ABB",
+  "&Precedes;": "\u227A",
+  "&PrecedesEqual;": "\u2AAF",
+  "&PrecedesSlantEqual;": "\u227C",
+  "&PrecedesTilde;": "\u227E",
+  "&Prime;": "\u2033",
+  "&Product;": "\u220F",
+  "&Proportion;": "\u2237",
+  "&Proportional;": "\u221D",
+  "&Pscr;": "\u{1D4AB}",
+  "&Psi;": "\u03A8",
+  "&QUOT": '"',
+  "&QUOT;": '"',
+  "&Qfr;": "\u{1D514}",
+  "&Qopf;": "\u211A",
+  "&Qscr;": "\u{1D4AC}",
+  "&RBarr;": "\u2910",
+  "&REG": "\xAE",
+  "&REG;": "\xAE",
+  "&Racute;": "\u0154",
+  "&Rang;": "\u27EB",
+  "&Rarr;": "\u21A0",
+  "&Rarrtl;": "\u2916",
+  "&Rcaron;": "\u0158",
+  "&Rcedil;": "\u0156",
+  "&Rcy;": "\u0420",
+  "&Re;": "\u211C",
+  "&ReverseElement;": "\u220B",
+  "&ReverseEquilibrium;": "\u21CB",
+  "&ReverseUpEquilibrium;": "\u296F",
+  "&Rfr;": "\u211C",
+  "&Rho;": "\u03A1",
+  "&RightAngleBracket;": "\u27E9",
+  "&RightArrow;": "\u2192",
+  "&RightArrowBar;": "\u21E5",
+  "&RightArrowLeftArrow;": "\u21C4",
+  "&RightCeiling;": "\u2309",
+  "&RightDoubleBracket;": "\u27E7",
+  "&RightDownTeeVector;": "\u295D",
+  "&RightDownVector;": "\u21C2",
+  "&RightDownVectorBar;": "\u2955",
+  "&RightFloor;": "\u230B",
+  "&RightTee;": "\u22A2",
+  "&RightTeeArrow;": "\u21A6",
+  "&RightTeeVector;": "\u295B",
+  "&RightTriangle;": "\u22B3",
+  "&RightTriangleBar;": "\u29D0",
+  "&RightTriangleEqual;": "\u22B5",
+  "&RightUpDownVector;": "\u294F",
+  "&RightUpTeeVector;": "\u295C",
+  "&RightUpVector;": "\u21BE",
+  "&RightUpVectorBar;": "\u2954",
+  "&RightVector;": "\u21C0",
+  "&RightVectorBar;": "\u2953",
+  "&Rightarrow;": "\u21D2",
+  "&Ropf;": "\u211D",
+  "&RoundImplies;": "\u2970",
+  "&Rrightarrow;": "\u21DB",
+  "&Rscr;": "\u211B",
+  "&Rsh;": "\u21B1",
+  "&RuleDelayed;": "\u29F4",
+  "&SHCHcy;": "\u0429",
+  "&SHcy;": "\u0428",
+  "&SOFTcy;": "\u042C",
+  "&Sacute;": "\u015A",
+  "&Sc;": "\u2ABC",
+  "&Scaron;": "\u0160",
+  "&Scedil;": "\u015E",
+  "&Scirc;": "\u015C",
+  "&Scy;": "\u0421",
+  "&Sfr;": "\u{1D516}",
+  "&ShortDownArrow;": "\u2193",
+  "&ShortLeftArrow;": "\u2190",
+  "&ShortRightArrow;": "\u2192",
+  "&ShortUpArrow;": "\u2191",
+  "&Sigma;": "\u03A3",
+  "&SmallCircle;": "\u2218",
+  "&Sopf;": "\u{1D54A}",
+  "&Sqrt;": "\u221A",
+  "&Square;": "\u25A1",
+  "&SquareIntersection;": "\u2293",
+  "&SquareSubset;": "\u228F",
+  "&SquareSubsetEqual;": "\u2291",
+  "&SquareSuperset;": "\u2290",
+  "&SquareSupersetEqual;": "\u2292",
+  "&SquareUnion;": "\u2294",
+  "&Sscr;": "\u{1D4AE}",
+  "&Star;": "\u22C6",
+  "&Sub;": "\u22D0",
+  "&Subset;": "\u22D0",
+  "&SubsetEqual;": "\u2286",
+  "&Succeeds;": "\u227B",
+  "&SucceedsEqual;": "\u2AB0",
+  "&SucceedsSlantEqual;": "\u227D",
+  "&SucceedsTilde;": "\u227F",
+  "&SuchThat;": "\u220B",
+  "&Sum;": "\u2211",
+  "&Sup;": "\u22D1",
+  "&Superset;": "\u2283",
+  "&SupersetEqual;": "\u2287",
+  "&Supset;": "\u22D1",
+  "&THORN": "\xDE",
+  "&THORN;": "\xDE",
+  "&TRADE;": "\u2122",
+  "&TSHcy;": "\u040B",
+  "&TScy;": "\u0426",
+  "&Tab;": "	",
+  "&Tau;": "\u03A4",
+  "&Tcaron;": "\u0164",
+  "&Tcedil;": "\u0162",
+  "&Tcy;": "\u0422",
+  "&Tfr;": "\u{1D517}",
+  "&Therefore;": "\u2234",
+  "&Theta;": "\u0398",
+  "&ThickSpace;": "\u205F\u200A",
+  "&ThinSpace;": "\u2009",
+  "&Tilde;": "\u223C",
+  "&TildeEqual;": "\u2243",
+  "&TildeFullEqual;": "\u2245",
+  "&TildeTilde;": "\u2248",
+  "&Topf;": "\u{1D54B}",
+  "&TripleDot;": "\u20DB",
+  "&Tscr;": "\u{1D4AF}",
+  "&Tstrok;": "\u0166",
+  "&Uacute": "\xDA",
+  "&Uacute;": "\xDA",
+  "&Uarr;": "\u219F",
+  "&Uarrocir;": "\u2949",
+  "&Ubrcy;": "\u040E",
+  "&Ubreve;": "\u016C",
+  "&Ucirc": "\xDB",
+  "&Ucirc;": "\xDB",
+  "&Ucy;": "\u0423",
+  "&Udblac;": "\u0170",
+  "&Ufr;": "\u{1D518}",
+  "&Ugrave": "\xD9",
+  "&Ugrave;": "\xD9",
+  "&Umacr;": "\u016A",
+  "&UnderBar;": "_",
+  "&UnderBrace;": "\u23DF",
+  "&UnderBracket;": "\u23B5",
+  "&UnderParenthesis;": "\u23DD",
+  "&Union;": "\u22C3",
+  "&UnionPlus;": "\u228E",
+  "&Uogon;": "\u0172",
+  "&Uopf;": "\u{1D54C}",
+  "&UpArrow;": "\u2191",
+  "&UpArrowBar;": "\u2912",
+  "&UpArrowDownArrow;": "\u21C5",
+  "&UpDownArrow;": "\u2195",
+  "&UpEquilibrium;": "\u296E",
+  "&UpTee;": "\u22A5",
+  "&UpTeeArrow;": "\u21A5",
+  "&Uparrow;": "\u21D1",
+  "&Updownarrow;": "\u21D5",
+  "&UpperLeftArrow;": "\u2196",
+  "&UpperRightArrow;": "\u2197",
+  "&Upsi;": "\u03D2",
+  "&Upsilon;": "\u03A5",
+  "&Uring;": "\u016E",
+  "&Uscr;": "\u{1D4B0}",
+  "&Utilde;": "\u0168",
+  "&Uuml": "\xDC",
+  "&Uuml;": "\xDC",
+  "&VDash;": "\u22AB",
+  "&Vbar;": "\u2AEB",
+  "&Vcy;": "\u0412",
+  "&Vdash;": "\u22A9",
+  "&Vdashl;": "\u2AE6",
+  "&Vee;": "\u22C1",
+  "&Verbar;": "\u2016",
+  "&Vert;": "\u2016",
+  "&VerticalBar;": "\u2223",
+  "&VerticalLine;": "|",
+  "&VerticalSeparator;": "\u2758",
+  "&VerticalTilde;": "\u2240",
+  "&VeryThinSpace;": "\u200A",
+  "&Vfr;": "\u{1D519}",
+  "&Vopf;": "\u{1D54D}",
+  "&Vscr;": "\u{1D4B1}",
+  "&Vvdash;": "\u22AA",
+  "&Wcirc;": "\u0174",
+  "&Wedge;": "\u22C0",
+  "&Wfr;": "\u{1D51A}",
+  "&Wopf;": "\u{1D54E}",
+  "&Wscr;": "\u{1D4B2}",
+  "&Xfr;": "\u{1D51B}",
+  "&Xi;": "\u039E",
+  "&Xopf;": "\u{1D54F}",
+  "&Xscr;": "\u{1D4B3}",
+  "&YAcy;": "\u042F",
+  "&YIcy;": "\u0407",
+  "&YUcy;": "\u042E",
+  "&Yacute": "\xDD",
+  "&Yacute;": "\xDD",
+  "&Ycirc;": "\u0176",
+  "&Ycy;": "\u042B",
+  "&Yfr;": "\u{1D51C}",
+  "&Yopf;": "\u{1D550}",
+  "&Yscr;": "\u{1D4B4}",
+  "&Yuml;": "\u0178",
+  "&ZHcy;": "\u0416",
+  "&Zacute;": "\u0179",
+  "&Zcaron;": "\u017D",
+  "&Zcy;": "\u0417",
+  "&Zdot;": "\u017B",
+  "&ZeroWidthSpace;": "\u200B",
+  "&Zeta;": "\u0396",
+  "&Zfr;": "\u2128",
+  "&Zopf;": "\u2124",
+  "&Zscr;": "\u{1D4B5}",
+  "&aacute": "\xE1",
+  "&aacute;": "\xE1",
+  "&abreve;": "\u0103",
+  "&ac;": "\u223E",
+  "&acE;": "\u223E\u0333",
+  "&acd;": "\u223F",
+  "&acirc": "\xE2",
+  "&acirc;": "\xE2",
+  "&acute": "\xB4",
+  "&acute;": "\xB4",
+  "&acy;": "\u0430",
+  "&aelig": "\xE6",
+  "&aelig;": "\xE6",
+  "&af;": "\u2061",
+  "&afr;": "\u{1D51E}",
+  "&agrave": "\xE0",
+  "&agrave;": "\xE0",
+  "&alefsym;": "\u2135",
+  "&aleph;": "\u2135",
+  "&alpha;": "\u03B1",
+  "&amacr;": "\u0101",
+  "&amalg;": "\u2A3F",
+  "&amp": "&",
+  "&amp;": "&",
+  "&and;": "\u2227",
+  "&andand;": "\u2A55",
+  "&andd;": "\u2A5C",
+  "&andslope;": "\u2A58",
+  "&andv;": "\u2A5A",
+  "&ang;": "\u2220",
+  "&ange;": "\u29A4",
+  "&angle;": "\u2220",
+  "&angmsd;": "\u2221",
+  "&angmsdaa;": "\u29A8",
+  "&angmsdab;": "\u29A9",
+  "&angmsdac;": "\u29AA",
+  "&angmsdad;": "\u29AB",
+  "&angmsdae;": "\u29AC",
+  "&angmsdaf;": "\u29AD",
+  "&angmsdag;": "\u29AE",
+  "&angmsdah;": "\u29AF",
+  "&angrt;": "\u221F",
+  "&angrtvb;": "\u22BE",
+  "&angrtvbd;": "\u299D",
+  "&angsph;": "\u2222",
+  "&angst;": "\xC5",
+  "&angzarr;": "\u237C",
+  "&aogon;": "\u0105",
+  "&aopf;": "\u{1D552}",
+  "&ap;": "\u2248",
+  "&apE;": "\u2A70",
+  "&apacir;": "\u2A6F",
+  "&ape;": "\u224A",
+  "&apid;": "\u224B",
+  "&apos;": "'",
+  "&approx;": "\u2248",
+  "&approxeq;": "\u224A",
+  "&aring": "\xE5",
+  "&aring;": "\xE5",
+  "&ascr;": "\u{1D4B6}",
+  "&ast;": "*",
+  "&asymp;": "\u2248",
+  "&asympeq;": "\u224D",
+  "&atilde": "\xE3",
+  "&atilde;": "\xE3",
+  "&auml": "\xE4",
+  "&auml;": "\xE4",
+  "&awconint;": "\u2233",
+  "&awint;": "\u2A11",
+  "&bNot;": "\u2AED",
+  "&backcong;": "\u224C",
+  "&backepsilon;": "\u03F6",
+  "&backprime;": "\u2035",
+  "&backsim;": "\u223D",
+  "&backsimeq;": "\u22CD",
+  "&barvee;": "\u22BD",
+  "&barwed;": "\u2305",
+  "&barwedge;": "\u2305",
+  "&bbrk;": "\u23B5",
+  "&bbrktbrk;": "\u23B6",
+  "&bcong;": "\u224C",
+  "&bcy;": "\u0431",
+  "&bdquo;": "\u201E",
+  "&becaus;": "\u2235",
+  "&because;": "\u2235",
+  "&bemptyv;": "\u29B0",
+  "&bepsi;": "\u03F6",
+  "&bernou;": "\u212C",
+  "&beta;": "\u03B2",
+  "&beth;": "\u2136",
+  "&between;": "\u226C",
+  "&bfr;": "\u{1D51F}",
+  "&bigcap;": "\u22C2",
+  "&bigcirc;": "\u25EF",
+  "&bigcup;": "\u22C3",
+  "&bigodot;": "\u2A00",
+  "&bigoplus;": "\u2A01",
+  "&bigotimes;": "\u2A02",
+  "&bigsqcup;": "\u2A06",
+  "&bigstar;": "\u2605",
+  "&bigtriangledown;": "\u25BD",
+  "&bigtriangleup;": "\u25B3",
+  "&biguplus;": "\u2A04",
+  "&bigvee;": "\u22C1",
+  "&bigwedge;": "\u22C0",
+  "&bkarow;": "\u290D",
+  "&blacklozenge;": "\u29EB",
+  "&blacksquare;": "\u25AA",
+  "&blacktriangle;": "\u25B4",
+  "&blacktriangledown;": "\u25BE",
+  "&blacktriangleleft;": "\u25C2",
+  "&blacktriangleright;": "\u25B8",
+  "&blank;": "\u2423",
+  "&blk12;": "\u2592",
+  "&blk14;": "\u2591",
+  "&blk34;": "\u2593",
+  "&block;": "\u2588",
+  "&bne;": "=\u20E5",
+  "&bnequiv;": "\u2261\u20E5",
+  "&bnot;": "\u2310",
+  "&bopf;": "\u{1D553}",
+  "&bot;": "\u22A5",
+  "&bottom;": "\u22A5",
+  "&bowtie;": "\u22C8",
+  "&boxDL;": "\u2557",
+  "&boxDR;": "\u2554",
+  "&boxDl;": "\u2556",
+  "&boxDr;": "\u2553",
+  "&boxH;": "\u2550",
+  "&boxHD;": "\u2566",
+  "&boxHU;": "\u2569",
+  "&boxHd;": "\u2564",
+  "&boxHu;": "\u2567",
+  "&boxUL;": "\u255D",
+  "&boxUR;": "\u255A",
+  "&boxUl;": "\u255C",
+  "&boxUr;": "\u2559",
+  "&boxV;": "\u2551",
+  "&boxVH;": "\u256C",
+  "&boxVL;": "\u2563",
+  "&boxVR;": "\u2560",
+  "&boxVh;": "\u256B",
+  "&boxVl;": "\u2562",
+  "&boxVr;": "\u255F",
+  "&boxbox;": "\u29C9",
+  "&boxdL;": "\u2555",
+  "&boxdR;": "\u2552",
+  "&boxdl;": "\u2510",
+  "&boxdr;": "\u250C",
+  "&boxh;": "\u2500",
+  "&boxhD;": "\u2565",
+  "&boxhU;": "\u2568",
+  "&boxhd;": "\u252C",
+  "&boxhu;": "\u2534",
+  "&boxminus;": "\u229F",
+  "&boxplus;": "\u229E",
+  "&boxtimes;": "\u22A0",
+  "&boxuL;": "\u255B",
+  "&boxuR;": "\u2558",
+  "&boxul;": "\u2518",
+  "&boxur;": "\u2514",
+  "&boxv;": "\u2502",
+  "&boxvH;": "\u256A",
+  "&boxvL;": "\u2561",
+  "&boxvR;": "\u255E",
+  "&boxvh;": "\u253C",
+  "&boxvl;": "\u2524",
+  "&boxvr;": "\u251C",
+  "&bprime;": "\u2035",
+  "&breve;": "\u02D8",
+  "&brvbar": "\xA6",
+  "&brvbar;": "\xA6",
+  "&bscr;": "\u{1D4B7}",
+  "&bsemi;": "\u204F",
+  "&bsim;": "\u223D",
+  "&bsime;": "\u22CD",
+  "&bsol;": "\\",
+  "&bsolb;": "\u29C5",
+  "&bsolhsub;": "\u27C8",
+  "&bull;": "\u2022",
+  "&bullet;": "\u2022",
+  "&bump;": "\u224E",
+  "&bumpE;": "\u2AAE",
+  "&bumpe;": "\u224F",
+  "&bumpeq;": "\u224F",
+  "&cacute;": "\u0107",
+  "&cap;": "\u2229",
+  "&capand;": "\u2A44",
+  "&capbrcup;": "\u2A49",
+  "&capcap;": "\u2A4B",
+  "&capcup;": "\u2A47",
+  "&capdot;": "\u2A40",
+  "&caps;": "\u2229\uFE00",
+  "&caret;": "\u2041",
+  "&caron;": "\u02C7",
+  "&ccaps;": "\u2A4D",
+  "&ccaron;": "\u010D",
+  "&ccedil": "\xE7",
+  "&ccedil;": "\xE7",
+  "&ccirc;": "\u0109",
+  "&ccups;": "\u2A4C",
+  "&ccupssm;": "\u2A50",
+  "&cdot;": "\u010B",
+  "&cedil": "\xB8",
+  "&cedil;": "\xB8",
+  "&cemptyv;": "\u29B2",
+  "&cent": "\xA2",
+  "&cent;": "\xA2",
+  "&centerdot;": "\xB7",
+  "&cfr;": "\u{1D520}",
+  "&chcy;": "\u0447",
+  "&check;": "\u2713",
+  "&checkmark;": "\u2713",
+  "&chi;": "\u03C7",
+  "&cir;": "\u25CB",
+  "&cirE;": "\u29C3",
+  "&circ;": "\u02C6",
+  "&circeq;": "\u2257",
+  "&circlearrowleft;": "\u21BA",
+  "&circlearrowright;": "\u21BB",
+  "&circledR;": "\xAE",
+  "&circledS;": "\u24C8",
+  "&circledast;": "\u229B",
+  "&circledcirc;": "\u229A",
+  "&circleddash;": "\u229D",
+  "&cire;": "\u2257",
+  "&cirfnint;": "\u2A10",
+  "&cirmid;": "\u2AEF",
+  "&cirscir;": "\u29C2",
+  "&clubs;": "\u2663",
+  "&clubsuit;": "\u2663",
+  "&colon;": ":",
+  "&colone;": "\u2254",
+  "&coloneq;": "\u2254",
+  "&comma;": ",",
+  "&commat;": "@",
+  "&comp;": "\u2201",
+  "&compfn;": "\u2218",
+  "&complement;": "\u2201",
+  "&complexes;": "\u2102",
+  "&cong;": "\u2245",
+  "&congdot;": "\u2A6D",
+  "&conint;": "\u222E",
+  "&copf;": "\u{1D554}",
+  "&coprod;": "\u2210",
+  "&copy": "\xA9",
+  "&copy;": "\xA9",
+  "&copysr;": "\u2117",
+  "&crarr;": "\u21B5",
+  "&cross;": "\u2717",
+  "&cscr;": "\u{1D4B8}",
+  "&csub;": "\u2ACF",
+  "&csube;": "\u2AD1",
+  "&csup;": "\u2AD0",
+  "&csupe;": "\u2AD2",
+  "&ctdot;": "\u22EF",
+  "&cudarrl;": "\u2938",
+  "&cudarrr;": "\u2935",
+  "&cuepr;": "\u22DE",
+  "&cuesc;": "\u22DF",
+  "&cularr;": "\u21B6",
+  "&cularrp;": "\u293D",
+  "&cup;": "\u222A",
+  "&cupbrcap;": "\u2A48",
+  "&cupcap;": "\u2A46",
+  "&cupcup;": "\u2A4A",
+  "&cupdot;": "\u228D",
+  "&cupor;": "\u2A45",
+  "&cups;": "\u222A\uFE00",
+  "&curarr;": "\u21B7",
+  "&curarrm;": "\u293C",
+  "&curlyeqprec;": "\u22DE",
+  "&curlyeqsucc;": "\u22DF",
+  "&curlyvee;": "\u22CE",
+  "&curlywedge;": "\u22CF",
+  "&curren": "\xA4",
+  "&curren;": "\xA4",
+  "&curvearrowleft;": "\u21B6",
+  "&curvearrowright;": "\u21B7",
+  "&cuvee;": "\u22CE",
+  "&cuwed;": "\u22CF",
+  "&cwconint;": "\u2232",
+  "&cwint;": "\u2231",
+  "&cylcty;": "\u232D",
+  "&dArr;": "\u21D3",
+  "&dHar;": "\u2965",
+  "&dagger;": "\u2020",
+  "&daleth;": "\u2138",
+  "&darr;": "\u2193",
+  "&dash;": "\u2010",
+  "&dashv;": "\u22A3",
+  "&dbkarow;": "\u290F",
+  "&dblac;": "\u02DD",
+  "&dcaron;": "\u010F",
+  "&dcy;": "\u0434",
+  "&dd;": "\u2146",
+  "&ddagger;": "\u2021",
+  "&ddarr;": "\u21CA",
+  "&ddotseq;": "\u2A77",
+  "&deg": "\xB0",
+  "&deg;": "\xB0",
+  "&delta;": "\u03B4",
+  "&demptyv;": "\u29B1",
+  "&dfisht;": "\u297F",
+  "&dfr;": "\u{1D521}",
+  "&dharl;": "\u21C3",
+  "&dharr;": "\u21C2",
+  "&diam;": "\u22C4",
+  "&diamond;": "\u22C4",
+  "&diamondsuit;": "\u2666",
+  "&diams;": "\u2666",
+  "&die;": "\xA8",
+  "&digamma;": "\u03DD",
+  "&disin;": "\u22F2",
+  "&div;": "\xF7",
+  "&divide": "\xF7",
+  "&divide;": "\xF7",
+  "&divideontimes;": "\u22C7",
+  "&divonx;": "\u22C7",
+  "&djcy;": "\u0452",
+  "&dlcorn;": "\u231E",
+  "&dlcrop;": "\u230D",
+  "&dollar;": "$",
+  "&dopf;": "\u{1D555}",
+  "&dot;": "\u02D9",
+  "&doteq;": "\u2250",
+  "&doteqdot;": "\u2251",
+  "&dotminus;": "\u2238",
+  "&dotplus;": "\u2214",
+  "&dotsquare;": "\u22A1",
+  "&doublebarwedge;": "\u2306",
+  "&downarrow;": "\u2193",
+  "&downdownarrows;": "\u21CA",
+  "&downharpoonleft;": "\u21C3",
+  "&downharpoonright;": "\u21C2",
+  "&drbkarow;": "\u2910",
+  "&drcorn;": "\u231F",
+  "&drcrop;": "\u230C",
+  "&dscr;": "\u{1D4B9}",
+  "&dscy;": "\u0455",
+  "&dsol;": "\u29F6",
+  "&dstrok;": "\u0111",
+  "&dtdot;": "\u22F1",
+  "&dtri;": "\u25BF",
+  "&dtrif;": "\u25BE",
+  "&duarr;": "\u21F5",
+  "&duhar;": "\u296F",
+  "&dwangle;": "\u29A6",
+  "&dzcy;": "\u045F",
+  "&dzigrarr;": "\u27FF",
+  "&eDDot;": "\u2A77",
+  "&eDot;": "\u2251",
+  "&eacute": "\xE9",
+  "&eacute;": "\xE9",
+  "&easter;": "\u2A6E",
+  "&ecaron;": "\u011B",
+  "&ecir;": "\u2256",
+  "&ecirc": "\xEA",
+  "&ecirc;": "\xEA",
+  "&ecolon;": "\u2255",
+  "&ecy;": "\u044D",
+  "&edot;": "\u0117",
+  "&ee;": "\u2147",
+  "&efDot;": "\u2252",
+  "&efr;": "\u{1D522}",
+  "&eg;": "\u2A9A",
+  "&egrave": "\xE8",
+  "&egrave;": "\xE8",
+  "&egs;": "\u2A96",
+  "&egsdot;": "\u2A98",
+  "&el;": "\u2A99",
+  "&elinters;": "\u23E7",
+  "&ell;": "\u2113",
+  "&els;": "\u2A95",
+  "&elsdot;": "\u2A97",
+  "&emacr;": "\u0113",
+  "&empty;": "\u2205",
+  "&emptyset;": "\u2205",
+  "&emptyv;": "\u2205",
+  "&emsp13;": "\u2004",
+  "&emsp14;": "\u2005",
+  "&emsp;": "\u2003",
+  "&eng;": "\u014B",
+  "&ensp;": "\u2002",
+  "&eogon;": "\u0119",
+  "&eopf;": "\u{1D556}",
+  "&epar;": "\u22D5",
+  "&eparsl;": "\u29E3",
+  "&eplus;": "\u2A71",
+  "&epsi;": "\u03B5",
+  "&epsilon;": "\u03B5",
+  "&epsiv;": "\u03F5",
+  "&eqcirc;": "\u2256",
+  "&eqcolon;": "\u2255",
+  "&eqsim;": "\u2242",
+  "&eqslantgtr;": "\u2A96",
+  "&eqslantless;": "\u2A95",
+  "&equals;": "=",
+  "&equest;": "\u225F",
+  "&equiv;": "\u2261",
+  "&equivDD;": "\u2A78",
+  "&eqvparsl;": "\u29E5",
+  "&erDot;": "\u2253",
+  "&erarr;": "\u2971",
+  "&escr;": "\u212F",
+  "&esdot;": "\u2250",
+  "&esim;": "\u2242",
+  "&eta;": "\u03B7",
+  "&eth": "\xF0",
+  "&eth;": "\xF0",
+  "&euml": "\xEB",
+  "&euml;": "\xEB",
+  "&euro;": "\u20AC",
+  "&excl;": "!",
+  "&exist;": "\u2203",
+  "&expectation;": "\u2130",
+  "&exponentiale;": "\u2147",
+  "&fallingdotseq;": "\u2252",
+  "&fcy;": "\u0444",
+  "&female;": "\u2640",
+  "&ffilig;": "\uFB03",
+  "&fflig;": "\uFB00",
+  "&ffllig;": "\uFB04",
+  "&ffr;": "\u{1D523}",
+  "&filig;": "\uFB01",
+  "&fjlig;": "fj",
+  "&flat;": "\u266D",
+  "&fllig;": "\uFB02",
+  "&fltns;": "\u25B1",
+  "&fnof;": "\u0192",
+  "&fopf;": "\u{1D557}",
+  "&forall;": "\u2200",
+  "&fork;": "\u22D4",
+  "&forkv;": "\u2AD9",
+  "&fpartint;": "\u2A0D",
+  "&frac12": "\xBD",
+  "&frac12;": "\xBD",
+  "&frac13;": "\u2153",
+  "&frac14": "\xBC",
+  "&frac14;": "\xBC",
+  "&frac15;": "\u2155",
+  "&frac16;": "\u2159",
+  "&frac18;": "\u215B",
+  "&frac23;": "\u2154",
+  "&frac25;": "\u2156",
+  "&frac34": "\xBE",
+  "&frac34;": "\xBE",
+  "&frac35;": "\u2157",
+  "&frac38;": "\u215C",
+  "&frac45;": "\u2158",
+  "&frac56;": "\u215A",
+  "&frac58;": "\u215D",
+  "&frac78;": "\u215E",
+  "&frasl;": "\u2044",
+  "&frown;": "\u2322",
+  "&fscr;": "\u{1D4BB}",
+  "&gE;": "\u2267",
+  "&gEl;": "\u2A8C",
+  "&gacute;": "\u01F5",
+  "&gamma;": "\u03B3",
+  "&gammad;": "\u03DD",
+  "&gap;": "\u2A86",
+  "&gbreve;": "\u011F",
+  "&gcirc;": "\u011D",
+  "&gcy;": "\u0433",
+  "&gdot;": "\u0121",
+  "&ge;": "\u2265",
+  "&gel;": "\u22DB",
+  "&geq;": "\u2265",
+  "&geqq;": "\u2267",
+  "&geqslant;": "\u2A7E",
+  "&ges;": "\u2A7E",
+  "&gescc;": "\u2AA9",
+  "&gesdot;": "\u2A80",
+  "&gesdoto;": "\u2A82",
+  "&gesdotol;": "\u2A84",
+  "&gesl;": "\u22DB\uFE00",
+  "&gesles;": "\u2A94",
+  "&gfr;": "\u{1D524}",
+  "&gg;": "\u226B",
+  "&ggg;": "\u22D9",
+  "&gimel;": "\u2137",
+  "&gjcy;": "\u0453",
+  "&gl;": "\u2277",
+  "&glE;": "\u2A92",
+  "&gla;": "\u2AA5",
+  "&glj;": "\u2AA4",
+  "&gnE;": "\u2269",
+  "&gnap;": "\u2A8A",
+  "&gnapprox;": "\u2A8A",
+  "&gne;": "\u2A88",
+  "&gneq;": "\u2A88",
+  "&gneqq;": "\u2269",
+  "&gnsim;": "\u22E7",
+  "&gopf;": "\u{1D558}",
+  "&grave;": "`",
+  "&gscr;": "\u210A",
+  "&gsim;": "\u2273",
+  "&gsime;": "\u2A8E",
+  "&gsiml;": "\u2A90",
+  "&gt": ">",
+  "&gt;": ">",
+  "&gtcc;": "\u2AA7",
+  "&gtcir;": "\u2A7A",
+  "&gtdot;": "\u22D7",
+  "&gtlPar;": "\u2995",
+  "&gtquest;": "\u2A7C",
+  "&gtrapprox;": "\u2A86",
+  "&gtrarr;": "\u2978",
+  "&gtrdot;": "\u22D7",
+  "&gtreqless;": "\u22DB",
+  "&gtreqqless;": "\u2A8C",
+  "&gtrless;": "\u2277",
+  "&gtrsim;": "\u2273",
+  "&gvertneqq;": "\u2269\uFE00",
+  "&gvnE;": "\u2269\uFE00",
+  "&hArr;": "\u21D4",
+  "&hairsp;": "\u200A",
+  "&half;": "\xBD",
+  "&hamilt;": "\u210B",
+  "&hardcy;": "\u044A",
+  "&harr;": "\u2194",
+  "&harrcir;": "\u2948",
+  "&harrw;": "\u21AD",
+  "&hbar;": "\u210F",
+  "&hcirc;": "\u0125",
+  "&hearts;": "\u2665",
+  "&heartsuit;": "\u2665",
+  "&hellip;": "\u2026",
+  "&hercon;": "\u22B9",
+  "&hfr;": "\u{1D525}",
+  "&hksearow;": "\u2925",
+  "&hkswarow;": "\u2926",
+  "&hoarr;": "\u21FF",
+  "&homtht;": "\u223B",
+  "&hookleftarrow;": "\u21A9",
+  "&hookrightarrow;": "\u21AA",
+  "&hopf;": "\u{1D559}",
+  "&horbar;": "\u2015",
+  "&hscr;": "\u{1D4BD}",
+  "&hslash;": "\u210F",
+  "&hstrok;": "\u0127",
+  "&hybull;": "\u2043",
+  "&hyphen;": "\u2010",
+  "&iacute": "\xED",
+  "&iacute;": "\xED",
+  "&ic;": "\u2063",
+  "&icirc": "\xEE",
+  "&icirc;": "\xEE",
+  "&icy;": "\u0438",
+  "&iecy;": "\u0435",
+  "&iexcl": "\xA1",
+  "&iexcl;": "\xA1",
+  "&iff;": "\u21D4",
+  "&ifr;": "\u{1D526}",
+  "&igrave": "\xEC",
+  "&igrave;": "\xEC",
+  "&ii;": "\u2148",
+  "&iiiint;": "\u2A0C",
+  "&iiint;": "\u222D",
+  "&iinfin;": "\u29DC",
+  "&iiota;": "\u2129",
+  "&ijlig;": "\u0133",
+  "&imacr;": "\u012B",
+  "&image;": "\u2111",
+  "&imagline;": "\u2110",
+  "&imagpart;": "\u2111",
+  "&imath;": "\u0131",
+  "&imof;": "\u22B7",
+  "&imped;": "\u01B5",
+  "&in;": "\u2208",
+  "&incare;": "\u2105",
+  "&infin;": "\u221E",
+  "&infintie;": "\u29DD",
+  "&inodot;": "\u0131",
+  "&int;": "\u222B",
+  "&intcal;": "\u22BA",
+  "&integers;": "\u2124",
+  "&intercal;": "\u22BA",
+  "&intlarhk;": "\u2A17",
+  "&intprod;": "\u2A3C",
+  "&iocy;": "\u0451",
+  "&iogon;": "\u012F",
+  "&iopf;": "\u{1D55A}",
+  "&iota;": "\u03B9",
+  "&iprod;": "\u2A3C",
+  "&iquest": "\xBF",
+  "&iquest;": "\xBF",
+  "&iscr;": "\u{1D4BE}",
+  "&isin;": "\u2208",
+  "&isinE;": "\u22F9",
+  "&isindot;": "\u22F5",
+  "&isins;": "\u22F4",
+  "&isinsv;": "\u22F3",
+  "&isinv;": "\u2208",
+  "&it;": "\u2062",
+  "&itilde;": "\u0129",
+  "&iukcy;": "\u0456",
+  "&iuml": "\xEF",
+  "&iuml;": "\xEF",
+  "&jcirc;": "\u0135",
+  "&jcy;": "\u0439",
+  "&jfr;": "\u{1D527}",
+  "&jmath;": "\u0237",
+  "&jopf;": "\u{1D55B}",
+  "&jscr;": "\u{1D4BF}",
+  "&jsercy;": "\u0458",
+  "&jukcy;": "\u0454",
+  "&kappa;": "\u03BA",
+  "&kappav;": "\u03F0",
+  "&kcedil;": "\u0137",
+  "&kcy;": "\u043A",
+  "&kfr;": "\u{1D528}",
+  "&kgreen;": "\u0138",
+  "&khcy;": "\u0445",
+  "&kjcy;": "\u045C",
+  "&kopf;": "\u{1D55C}",
+  "&kscr;": "\u{1D4C0}",
+  "&lAarr;": "\u21DA",
+  "&lArr;": "\u21D0",
+  "&lAtail;": "\u291B",
+  "&lBarr;": "\u290E",
+  "&lE;": "\u2266",
+  "&lEg;": "\u2A8B",
+  "&lHar;": "\u2962",
+  "&lacute;": "\u013A",
+  "&laemptyv;": "\u29B4",
+  "&lagran;": "\u2112",
+  "&lambda;": "\u03BB",
+  "&lang;": "\u27E8",
+  "&langd;": "\u2991",
+  "&langle;": "\u27E8",
+  "&lap;": "\u2A85",
+  "&laquo": "\xAB",
+  "&laquo;": "\xAB",
+  "&larr;": "\u2190",
+  "&larrb;": "\u21E4",
+  "&larrbfs;": "\u291F",
+  "&larrfs;": "\u291D",
+  "&larrhk;": "\u21A9",
+  "&larrlp;": "\u21AB",
+  "&larrpl;": "\u2939",
+  "&larrsim;": "\u2973",
+  "&larrtl;": "\u21A2",
+  "&lat;": "\u2AAB",
+  "&latail;": "\u2919",
+  "&late;": "\u2AAD",
+  "&lates;": "\u2AAD\uFE00",
+  "&lbarr;": "\u290C",
+  "&lbbrk;": "\u2772",
+  "&lbrace;": "{",
+  "&lbrack;": "[",
+  "&lbrke;": "\u298B",
+  "&lbrksld;": "\u298F",
+  "&lbrkslu;": "\u298D",
+  "&lcaron;": "\u013E",
+  "&lcedil;": "\u013C",
+  "&lceil;": "\u2308",
+  "&lcub;": "{",
+  "&lcy;": "\u043B",
+  "&ldca;": "\u2936",
+  "&ldquo;": "\u201C",
+  "&ldquor;": "\u201E",
+  "&ldrdhar;": "\u2967",
+  "&ldrushar;": "\u294B",
+  "&ldsh;": "\u21B2",
+  "&le;": "\u2264",
+  "&leftarrow;": "\u2190",
+  "&leftarrowtail;": "\u21A2",
+  "&leftharpoondown;": "\u21BD",
+  "&leftharpoonup;": "\u21BC",
+  "&leftleftarrows;": "\u21C7",
+  "&leftrightarrow;": "\u2194",
+  "&leftrightarrows;": "\u21C6",
+  "&leftrightharpoons;": "\u21CB",
+  "&leftrightsquigarrow;": "\u21AD",
+  "&leftthreetimes;": "\u22CB",
+  "&leg;": "\u22DA",
+  "&leq;": "\u2264",
+  "&leqq;": "\u2266",
+  "&leqslant;": "\u2A7D",
+  "&les;": "\u2A7D",
+  "&lescc;": "\u2AA8",
+  "&lesdot;": "\u2A7F",
+  "&lesdoto;": "\u2A81",
+  "&lesdotor;": "\u2A83",
+  "&lesg;": "\u22DA\uFE00",
+  "&lesges;": "\u2A93",
+  "&lessapprox;": "\u2A85",
+  "&lessdot;": "\u22D6",
+  "&lesseqgtr;": "\u22DA",
+  "&lesseqqgtr;": "\u2A8B",
+  "&lessgtr;": "\u2276",
+  "&lesssim;": "\u2272",
+  "&lfisht;": "\u297C",
+  "&lfloor;": "\u230A",
+  "&lfr;": "\u{1D529}",
+  "&lg;": "\u2276",
+  "&lgE;": "\u2A91",
+  "&lhard;": "\u21BD",
+  "&lharu;": "\u21BC",
+  "&lharul;": "\u296A",
+  "&lhblk;": "\u2584",
+  "&ljcy;": "\u0459",
+  "&ll;": "\u226A",
+  "&llarr;": "\u21C7",
+  "&llcorner;": "\u231E",
+  "&llhard;": "\u296B",
+  "&lltri;": "\u25FA",
+  "&lmidot;": "\u0140",
+  "&lmoust;": "\u23B0",
+  "&lmoustache;": "\u23B0",
+  "&lnE;": "\u2268",
+  "&lnap;": "\u2A89",
+  "&lnapprox;": "\u2A89",
+  "&lne;": "\u2A87",
+  "&lneq;": "\u2A87",
+  "&lneqq;": "\u2268",
+  "&lnsim;": "\u22E6",
+  "&loang;": "\u27EC",
+  "&loarr;": "\u21FD",
+  "&lobrk;": "\u27E6",
+  "&longleftarrow;": "\u27F5",
+  "&longleftrightarrow;": "\u27F7",
+  "&longmapsto;": "\u27FC",
+  "&longrightarrow;": "\u27F6",
+  "&looparrowleft;": "\u21AB",
+  "&looparrowright;": "\u21AC",
+  "&lopar;": "\u2985",
+  "&lopf;": "\u{1D55D}",
+  "&loplus;": "\u2A2D",
+  "&lotimes;": "\u2A34",
+  "&lowast;": "\u2217",
+  "&lowbar;": "_",
+  "&loz;": "\u25CA",
+  "&lozenge;": "\u25CA",
+  "&lozf;": "\u29EB",
+  "&lpar;": "(",
+  "&lparlt;": "\u2993",
+  "&lrarr;": "\u21C6",
+  "&lrcorner;": "\u231F",
+  "&lrhar;": "\u21CB",
+  "&lrhard;": "\u296D",
+  "&lrm;": "\u200E",
+  "&lrtri;": "\u22BF",
+  "&lsaquo;": "\u2039",
+  "&lscr;": "\u{1D4C1}",
+  "&lsh;": "\u21B0",
+  "&lsim;": "\u2272",
+  "&lsime;": "\u2A8D",
+  "&lsimg;": "\u2A8F",
+  "&lsqb;": "[",
+  "&lsquo;": "\u2018",
+  "&lsquor;": "\u201A",
+  "&lstrok;": "\u0142",
+  "&lt": "<",
+  "&lt;": "<",
+  "&ltcc;": "\u2AA6",
+  "&ltcir;": "\u2A79",
+  "&ltdot;": "\u22D6",
+  "&lthree;": "\u22CB",
+  "&ltimes;": "\u22C9",
+  "&ltlarr;": "\u2976",
+  "&ltquest;": "\u2A7B",
+  "&ltrPar;": "\u2996",
+  "&ltri;": "\u25C3",
+  "&ltrie;": "\u22B4",
+  "&ltrif;": "\u25C2",
+  "&lurdshar;": "\u294A",
+  "&luruhar;": "\u2966",
+  "&lvertneqq;": "\u2268\uFE00",
+  "&lvnE;": "\u2268\uFE00",
+  "&mDDot;": "\u223A",
+  "&macr": "\xAF",
+  "&macr;": "\xAF",
+  "&male;": "\u2642",
+  "&malt;": "\u2720",
+  "&maltese;": "\u2720",
+  "&map;": "\u21A6",
+  "&mapsto;": "\u21A6",
+  "&mapstodown;": "\u21A7",
+  "&mapstoleft;": "\u21A4",
+  "&mapstoup;": "\u21A5",
+  "&marker;": "\u25AE",
+  "&mcomma;": "\u2A29",
+  "&mcy;": "\u043C",
+  "&mdash;": "\u2014",
+  "&measuredangle;": "\u2221",
+  "&mfr;": "\u{1D52A}",
+  "&mho;": "\u2127",
+  "&micro": "\xB5",
+  "&micro;": "\xB5",
+  "&mid;": "\u2223",
+  "&midast;": "*",
+  "&midcir;": "\u2AF0",
+  "&middot": "\xB7",
+  "&middot;": "\xB7",
+  "&minus;": "\u2212",
+  "&minusb;": "\u229F",
+  "&minusd;": "\u2238",
+  "&minusdu;": "\u2A2A",
+  "&mlcp;": "\u2ADB",
+  "&mldr;": "\u2026",
+  "&mnplus;": "\u2213",
+  "&models;": "\u22A7",
+  "&mopf;": "\u{1D55E}",
+  "&mp;": "\u2213",
+  "&mscr;": "\u{1D4C2}",
+  "&mstpos;": "\u223E",
+  "&mu;": "\u03BC",
+  "&multimap;": "\u22B8",
+  "&mumap;": "\u22B8",
+  "&nGg;": "\u22D9\u0338",
+  "&nGt;": "\u226B\u20D2",
+  "&nGtv;": "\u226B\u0338",
+  "&nLeftarrow;": "\u21CD",
+  "&nLeftrightarrow;": "\u21CE",
+  "&nLl;": "\u22D8\u0338",
+  "&nLt;": "\u226A\u20D2",
+  "&nLtv;": "\u226A\u0338",
+  "&nRightarrow;": "\u21CF",
+  "&nVDash;": "\u22AF",
+  "&nVdash;": "\u22AE",
+  "&nabla;": "\u2207",
+  "&nacute;": "\u0144",
+  "&nang;": "\u2220\u20D2",
+  "&nap;": "\u2249",
+  "&napE;": "\u2A70\u0338",
+  "&napid;": "\u224B\u0338",
+  "&napos;": "\u0149",
+  "&napprox;": "\u2249",
+  "&natur;": "\u266E",
+  "&natural;": "\u266E",
+  "&naturals;": "\u2115",
+  "&nbsp": "\xA0",
+  "&nbsp;": "\xA0",
+  "&nbump;": "\u224E\u0338",
+  "&nbumpe;": "\u224F\u0338",
+  "&ncap;": "\u2A43",
+  "&ncaron;": "\u0148",
+  "&ncedil;": "\u0146",
+  "&ncong;": "\u2247",
+  "&ncongdot;": "\u2A6D\u0338",
+  "&ncup;": "\u2A42",
+  "&ncy;": "\u043D",
+  "&ndash;": "\u2013",
+  "&ne;": "\u2260",
+  "&neArr;": "\u21D7",
+  "&nearhk;": "\u2924",
+  "&nearr;": "\u2197",
+  "&nearrow;": "\u2197",
+  "&nedot;": "\u2250\u0338",
+  "&nequiv;": "\u2262",
+  "&nesear;": "\u2928",
+  "&nesim;": "\u2242\u0338",
+  "&nexist;": "\u2204",
+  "&nexists;": "\u2204",
+  "&nfr;": "\u{1D52B}",
+  "&ngE;": "\u2267\u0338",
+  "&nge;": "\u2271",
+  "&ngeq;": "\u2271",
+  "&ngeqq;": "\u2267\u0338",
+  "&ngeqslant;": "\u2A7E\u0338",
+  "&nges;": "\u2A7E\u0338",
+  "&ngsim;": "\u2275",
+  "&ngt;": "\u226F",
+  "&ngtr;": "\u226F",
+  "&nhArr;": "\u21CE",
+  "&nharr;": "\u21AE",
+  "&nhpar;": "\u2AF2",
+  "&ni;": "\u220B",
+  "&nis;": "\u22FC",
+  "&nisd;": "\u22FA",
+  "&niv;": "\u220B",
+  "&njcy;": "\u045A",
+  "&nlArr;": "\u21CD",
+  "&nlE;": "\u2266\u0338",
+  "&nlarr;": "\u219A",
+  "&nldr;": "\u2025",
+  "&nle;": "\u2270",
+  "&nleftarrow;": "\u219A",
+  "&nleftrightarrow;": "\u21AE",
+  "&nleq;": "\u2270",
+  "&nleqq;": "\u2266\u0338",
+  "&nleqslant;": "\u2A7D\u0338",
+  "&nles;": "\u2A7D\u0338",
+  "&nless;": "\u226E",
+  "&nlsim;": "\u2274",
+  "&nlt;": "\u226E",
+  "&nltri;": "\u22EA",
+  "&nltrie;": "\u22EC",
+  "&nmid;": "\u2224",
+  "&nopf;": "\u{1D55F}",
+  "&not": "\xAC",
+  "&not;": "\xAC",
+  "&notin;": "\u2209",
+  "&notinE;": "\u22F9\u0338",
+  "&notindot;": "\u22F5\u0338",
+  "&notinva;": "\u2209",
+  "&notinvb;": "\u22F7",
+  "&notinvc;": "\u22F6",
+  "&notni;": "\u220C",
+  "&notniva;": "\u220C",
+  "&notnivb;": "\u22FE",
+  "&notnivc;": "\u22FD",
+  "&npar;": "\u2226",
+  "&nparallel;": "\u2226",
+  "&nparsl;": "\u2AFD\u20E5",
+  "&npart;": "\u2202\u0338",
+  "&npolint;": "\u2A14",
+  "&npr;": "\u2280",
+  "&nprcue;": "\u22E0",
+  "&npre;": "\u2AAF\u0338",
+  "&nprec;": "\u2280",
+  "&npreceq;": "\u2AAF\u0338",
+  "&nrArr;": "\u21CF",
+  "&nrarr;": "\u219B",
+  "&nrarrc;": "\u2933\u0338",
+  "&nrarrw;": "\u219D\u0338",
+  "&nrightarrow;": "\u219B",
+  "&nrtri;": "\u22EB",
+  "&nrtrie;": "\u22ED",
+  "&nsc;": "\u2281",
+  "&nsccue;": "\u22E1",
+  "&nsce;": "\u2AB0\u0338",
+  "&nscr;": "\u{1D4C3}",
+  "&nshortmid;": "\u2224",
+  "&nshortparallel;": "\u2226",
+  "&nsim;": "\u2241",
+  "&nsime;": "\u2244",
+  "&nsimeq;": "\u2244",
+  "&nsmid;": "\u2224",
+  "&nspar;": "\u2226",
+  "&nsqsube;": "\u22E2",
+  "&nsqsupe;": "\u22E3",
+  "&nsub;": "\u2284",
+  "&nsubE;": "\u2AC5\u0338",
+  "&nsube;": "\u2288",
+  "&nsubset;": "\u2282\u20D2",
+  "&nsubseteq;": "\u2288",
+  "&nsubseteqq;": "\u2AC5\u0338",
+  "&nsucc;": "\u2281",
+  "&nsucceq;": "\u2AB0\u0338",
+  "&nsup;": "\u2285",
+  "&nsupE;": "\u2AC6\u0338",
+  "&nsupe;": "\u2289",
+  "&nsupset;": "\u2283\u20D2",
+  "&nsupseteq;": "\u2289",
+  "&nsupseteqq;": "\u2AC6\u0338",
+  "&ntgl;": "\u2279",
+  "&ntilde": "\xF1",
+  "&ntilde;": "\xF1",
+  "&ntlg;": "\u2278",
+  "&ntriangleleft;": "\u22EA",
+  "&ntrianglelefteq;": "\u22EC",
+  "&ntriangleright;": "\u22EB",
+  "&ntrianglerighteq;": "\u22ED",
+  "&nu;": "\u03BD",
+  "&num;": "#",
+  "&numero;": "\u2116",
+  "&numsp;": "\u2007",
+  "&nvDash;": "\u22AD",
+  "&nvHarr;": "\u2904",
+  "&nvap;": "\u224D\u20D2",
+  "&nvdash;": "\u22AC",
+  "&nvge;": "\u2265\u20D2",
+  "&nvgt;": ">\u20D2",
+  "&nvinfin;": "\u29DE",
+  "&nvlArr;": "\u2902",
+  "&nvle;": "\u2264\u20D2",
+  "&nvlt;": "<\u20D2",
+  "&nvltrie;": "\u22B4\u20D2",
+  "&nvrArr;": "\u2903",
+  "&nvrtrie;": "\u22B5\u20D2",
+  "&nvsim;": "\u223C\u20D2",
+  "&nwArr;": "\u21D6",
+  "&nwarhk;": "\u2923",
+  "&nwarr;": "\u2196",
+  "&nwarrow;": "\u2196",
+  "&nwnear;": "\u2927",
+  "&oS;": "\u24C8",
+  "&oacute": "\xF3",
+  "&oacute;": "\xF3",
+  "&oast;": "\u229B",
+  "&ocir;": "\u229A",
+  "&ocirc": "\xF4",
+  "&ocirc;": "\xF4",
+  "&ocy;": "\u043E",
+  "&odash;": "\u229D",
+  "&odblac;": "\u0151",
+  "&odiv;": "\u2A38",
+  "&odot;": "\u2299",
+  "&odsold;": "\u29BC",
+  "&oelig;": "\u0153",
+  "&ofcir;": "\u29BF",
+  "&ofr;": "\u{1D52C}",
+  "&ogon;": "\u02DB",
+  "&ograve": "\xF2",
+  "&ograve;": "\xF2",
+  "&ogt;": "\u29C1",
+  "&ohbar;": "\u29B5",
+  "&ohm;": "\u03A9",
+  "&oint;": "\u222E",
+  "&olarr;": "\u21BA",
+  "&olcir;": "\u29BE",
+  "&olcross;": "\u29BB",
+  "&oline;": "\u203E",
+  "&olt;": "\u29C0",
+  "&omacr;": "\u014D",
+  "&omega;": "\u03C9",
+  "&omicron;": "\u03BF",
+  "&omid;": "\u29B6",
+  "&ominus;": "\u2296",
+  "&oopf;": "\u{1D560}",
+  "&opar;": "\u29B7",
+  "&operp;": "\u29B9",
+  "&oplus;": "\u2295",
+  "&or;": "\u2228",
+  "&orarr;": "\u21BB",
+  "&ord;": "\u2A5D",
+  "&order;": "\u2134",
+  "&orderof;": "\u2134",
+  "&ordf": "\xAA",
+  "&ordf;": "\xAA",
+  "&ordm": "\xBA",
+  "&ordm;": "\xBA",
+  "&origof;": "\u22B6",
+  "&oror;": "\u2A56",
+  "&orslope;": "\u2A57",
+  "&orv;": "\u2A5B",
+  "&oscr;": "\u2134",
+  "&oslash": "\xF8",
+  "&oslash;": "\xF8",
+  "&osol;": "\u2298",
+  "&otilde": "\xF5",
+  "&otilde;": "\xF5",
+  "&otimes;": "\u2297",
+  "&otimesas;": "\u2A36",
+  "&ouml": "\xF6",
+  "&ouml;": "\xF6",
+  "&ovbar;": "\u233D",
+  "&par;": "\u2225",
+  "&para": "\xB6",
+  "&para;": "\xB6",
+  "&parallel;": "\u2225",
+  "&parsim;": "\u2AF3",
+  "&parsl;": "\u2AFD",
+  "&part;": "\u2202",
+  "&pcy;": "\u043F",
+  "&percnt;": "%",
+  "&period;": ".",
+  "&permil;": "\u2030",
+  "&perp;": "\u22A5",
+  "&pertenk;": "\u2031",
+  "&pfr;": "\u{1D52D}",
+  "&phi;": "\u03C6",
+  "&phiv;": "\u03D5",
+  "&phmmat;": "\u2133",
+  "&phone;": "\u260E",
+  "&pi;": "\u03C0",
+  "&pitchfork;": "\u22D4",
+  "&piv;": "\u03D6",
+  "&planck;": "\u210F",
+  "&planckh;": "\u210E",
+  "&plankv;": "\u210F",
+  "&plus;": "+",
+  "&plusacir;": "\u2A23",
+  "&plusb;": "\u229E",
+  "&pluscir;": "\u2A22",
+  "&plusdo;": "\u2214",
+  "&plusdu;": "\u2A25",
+  "&pluse;": "\u2A72",
+  "&plusmn": "\xB1",
+  "&plusmn;": "\xB1",
+  "&plussim;": "\u2A26",
+  "&plustwo;": "\u2A27",
+  "&pm;": "\xB1",
+  "&pointint;": "\u2A15",
+  "&popf;": "\u{1D561}",
+  "&pound": "\xA3",
+  "&pound;": "\xA3",
+  "&pr;": "\u227A",
+  "&prE;": "\u2AB3",
+  "&prap;": "\u2AB7",
+  "&prcue;": "\u227C",
+  "&pre;": "\u2AAF",
+  "&prec;": "\u227A",
+  "&precapprox;": "\u2AB7",
+  "&preccurlyeq;": "\u227C",
+  "&preceq;": "\u2AAF",
+  "&precnapprox;": "\u2AB9",
+  "&precneqq;": "\u2AB5",
+  "&precnsim;": "\u22E8",
+  "&precsim;": "\u227E",
+  "&prime;": "\u2032",
+  "&primes;": "\u2119",
+  "&prnE;": "\u2AB5",
+  "&prnap;": "\u2AB9",
+  "&prnsim;": "\u22E8",
+  "&prod;": "\u220F",
+  "&profalar;": "\u232E",
+  "&profline;": "\u2312",
+  "&profsurf;": "\u2313",
+  "&prop;": "\u221D",
+  "&propto;": "\u221D",
+  "&prsim;": "\u227E",
+  "&prurel;": "\u22B0",
+  "&pscr;": "\u{1D4C5}",
+  "&psi;": "\u03C8",
+  "&puncsp;": "\u2008",
+  "&qfr;": "\u{1D52E}",
+  "&qint;": "\u2A0C",
+  "&qopf;": "\u{1D562}",
+  "&qprime;": "\u2057",
+  "&qscr;": "\u{1D4C6}",
+  "&quaternions;": "\u210D",
+  "&quatint;": "\u2A16",
+  "&quest;": "?",
+  "&questeq;": "\u225F",
+  "&quot": '"',
+  "&quot;": '"',
+  "&rAarr;": "\u21DB",
+  "&rArr;": "\u21D2",
+  "&rAtail;": "\u291C",
+  "&rBarr;": "\u290F",
+  "&rHar;": "\u2964",
+  "&race;": "\u223D\u0331",
+  "&racute;": "\u0155",
+  "&radic;": "\u221A",
+  "&raemptyv;": "\u29B3",
+  "&rang;": "\u27E9",
+  "&rangd;": "\u2992",
+  "&range;": "\u29A5",
+  "&rangle;": "\u27E9",
+  "&raquo": "\xBB",
+  "&raquo;": "\xBB",
+  "&rarr;": "\u2192",
+  "&rarrap;": "\u2975",
+  "&rarrb;": "\u21E5",
+  "&rarrbfs;": "\u2920",
+  "&rarrc;": "\u2933",
+  "&rarrfs;": "\u291E",
+  "&rarrhk;": "\u21AA",
+  "&rarrlp;": "\u21AC",
+  "&rarrpl;": "\u2945",
+  "&rarrsim;": "\u2974",
+  "&rarrtl;": "\u21A3",
+  "&rarrw;": "\u219D",
+  "&ratail;": "\u291A",
+  "&ratio;": "\u2236",
+  "&rationals;": "\u211A",
+  "&rbarr;": "\u290D",
+  "&rbbrk;": "\u2773",
+  "&rbrace;": "}",
+  "&rbrack;": "]",
+  "&rbrke;": "\u298C",
+  "&rbrksld;": "\u298E",
+  "&rbrkslu;": "\u2990",
+  "&rcaron;": "\u0159",
+  "&rcedil;": "\u0157",
+  "&rceil;": "\u2309",
+  "&rcub;": "}",
+  "&rcy;": "\u0440",
+  "&rdca;": "\u2937",
+  "&rdldhar;": "\u2969",
+  "&rdquo;": "\u201D",
+  "&rdquor;": "\u201D",
+  "&rdsh;": "\u21B3",
+  "&real;": "\u211C",
+  "&realine;": "\u211B",
+  "&realpart;": "\u211C",
+  "&reals;": "\u211D",
+  "&rect;": "\u25AD",
+  "&reg": "\xAE",
+  "&reg;": "\xAE",
+  "&rfisht;": "\u297D",
+  "&rfloor;": "\u230B",
+  "&rfr;": "\u{1D52F}",
+  "&rhard;": "\u21C1",
+  "&rharu;": "\u21C0",
+  "&rharul;": "\u296C",
+  "&rho;": "\u03C1",
+  "&rhov;": "\u03F1",
+  "&rightarrow;": "\u2192",
+  "&rightarrowtail;": "\u21A3",
+  "&rightharpoondown;": "\u21C1",
+  "&rightharpoonup;": "\u21C0",
+  "&rightleftarrows;": "\u21C4",
+  "&rightleftharpoons;": "\u21CC",
+  "&rightrightarrows;": "\u21C9",
+  "&rightsquigarrow;": "\u219D",
+  "&rightthreetimes;": "\u22CC",
+  "&ring;": "\u02DA",
+  "&risingdotseq;": "\u2253",
+  "&rlarr;": "\u21C4",
+  "&rlhar;": "\u21CC",
+  "&rlm;": "\u200F",
+  "&rmoust;": "\u23B1",
+  "&rmoustache;": "\u23B1",
+  "&rnmid;": "\u2AEE",
+  "&roang;": "\u27ED",
+  "&roarr;": "\u21FE",
+  "&robrk;": "\u27E7",
+  "&ropar;": "\u2986",
+  "&ropf;": "\u{1D563}",
+  "&roplus;": "\u2A2E",
+  "&rotimes;": "\u2A35",
+  "&rpar;": ")",
+  "&rpargt;": "\u2994",
+  "&rppolint;": "\u2A12",
+  "&rrarr;": "\u21C9",
+  "&rsaquo;": "\u203A",
+  "&rscr;": "\u{1D4C7}",
+  "&rsh;": "\u21B1",
+  "&rsqb;": "]",
+  "&rsquo;": "\u2019",
+  "&rsquor;": "\u2019",
+  "&rthree;": "\u22CC",
+  "&rtimes;": "\u22CA",
+  "&rtri;": "\u25B9",
+  "&rtrie;": "\u22B5",
+  "&rtrif;": "\u25B8",
+  "&rtriltri;": "\u29CE",
+  "&ruluhar;": "\u2968",
+  "&rx;": "\u211E",
+  "&sacute;": "\u015B",
+  "&sbquo;": "\u201A",
+  "&sc;": "\u227B",
+  "&scE;": "\u2AB4",
+  "&scap;": "\u2AB8",
+  "&scaron;": "\u0161",
+  "&sccue;": "\u227D",
+  "&sce;": "\u2AB0",
+  "&scedil;": "\u015F",
+  "&scirc;": "\u015D",
+  "&scnE;": "\u2AB6",
+  "&scnap;": "\u2ABA",
+  "&scnsim;": "\u22E9",
+  "&scpolint;": "\u2A13",
+  "&scsim;": "\u227F",
+  "&scy;": "\u0441",
+  "&sdot;": "\u22C5",
+  "&sdotb;": "\u22A1",
+  "&sdote;": "\u2A66",
+  "&seArr;": "\u21D8",
+  "&searhk;": "\u2925",
+  "&searr;": "\u2198",
+  "&searrow;": "\u2198",
+  "&sect": "\xA7",
+  "&sect;": "\xA7",
+  "&semi;": ";",
+  "&seswar;": "\u2929",
+  "&setminus;": "\u2216",
+  "&setmn;": "\u2216",
+  "&sext;": "\u2736",
+  "&sfr;": "\u{1D530}",
+  "&sfrown;": "\u2322",
+  "&sharp;": "\u266F",
+  "&shchcy;": "\u0449",
+  "&shcy;": "\u0448",
+  "&shortmid;": "\u2223",
+  "&shortparallel;": "\u2225",
+  "&shy": "\xAD",
+  "&shy;": "\xAD",
+  "&sigma;": "\u03C3",
+  "&sigmaf;": "\u03C2",
+  "&sigmav;": "\u03C2",
+  "&sim;": "\u223C",
+  "&simdot;": "\u2A6A",
+  "&sime;": "\u2243",
+  "&simeq;": "\u2243",
+  "&simg;": "\u2A9E",
+  "&simgE;": "\u2AA0",
+  "&siml;": "\u2A9D",
+  "&simlE;": "\u2A9F",
+  "&simne;": "\u2246",
+  "&simplus;": "\u2A24",
+  "&simrarr;": "\u2972",
+  "&slarr;": "\u2190",
+  "&smallsetminus;": "\u2216",
+  "&smashp;": "\u2A33",
+  "&smeparsl;": "\u29E4",
+  "&smid;": "\u2223",
+  "&smile;": "\u2323",
+  "&smt;": "\u2AAA",
+  "&smte;": "\u2AAC",
+  "&smtes;": "\u2AAC\uFE00",
+  "&softcy;": "\u044C",
+  "&sol;": "/",
+  "&solb;": "\u29C4",
+  "&solbar;": "\u233F",
+  "&sopf;": "\u{1D564}",
+  "&spades;": "\u2660",
+  "&spadesuit;": "\u2660",
+  "&spar;": "\u2225",
+  "&sqcap;": "\u2293",
+  "&sqcaps;": "\u2293\uFE00",
+  "&sqcup;": "\u2294",
+  "&sqcups;": "\u2294\uFE00",
+  "&sqsub;": "\u228F",
+  "&sqsube;": "\u2291",
+  "&sqsubset;": "\u228F",
+  "&sqsubseteq;": "\u2291",
+  "&sqsup;": "\u2290",
+  "&sqsupe;": "\u2292",
+  "&sqsupset;": "\u2290",
+  "&sqsupseteq;": "\u2292",
+  "&squ;": "\u25A1",
+  "&square;": "\u25A1",
+  "&squarf;": "\u25AA",
+  "&squf;": "\u25AA",
+  "&srarr;": "\u2192",
+  "&sscr;": "\u{1D4C8}",
+  "&ssetmn;": "\u2216",
+  "&ssmile;": "\u2323",
+  "&sstarf;": "\u22C6",
+  "&star;": "\u2606",
+  "&starf;": "\u2605",
+  "&straightepsilon;": "\u03F5",
+  "&straightphi;": "\u03D5",
+  "&strns;": "\xAF",
+  "&sub;": "\u2282",
+  "&subE;": "\u2AC5",
+  "&subdot;": "\u2ABD",
+  "&sube;": "\u2286",
+  "&subedot;": "\u2AC3",
+  "&submult;": "\u2AC1",
+  "&subnE;": "\u2ACB",
+  "&subne;": "\u228A",
+  "&subplus;": "\u2ABF",
+  "&subrarr;": "\u2979",
+  "&subset;": "\u2282",
+  "&subseteq;": "\u2286",
+  "&subseteqq;": "\u2AC5",
+  "&subsetneq;": "\u228A",
+  "&subsetneqq;": "\u2ACB",
+  "&subsim;": "\u2AC7",
+  "&subsub;": "\u2AD5",
+  "&subsup;": "\u2AD3",
+  "&succ;": "\u227B",
+  "&succapprox;": "\u2AB8",
+  "&succcurlyeq;": "\u227D",
+  "&succeq;": "\u2AB0",
+  "&succnapprox;": "\u2ABA",
+  "&succneqq;": "\u2AB6",
+  "&succnsim;": "\u22E9",
+  "&succsim;": "\u227F",
+  "&sum;": "\u2211",
+  "&sung;": "\u266A",
+  "&sup1": "\xB9",
+  "&sup1;": "\xB9",
+  "&sup2": "\xB2",
+  "&sup2;": "\xB2",
+  "&sup3": "\xB3",
+  "&sup3;": "\xB3",
+  "&sup;": "\u2283",
+  "&supE;": "\u2AC6",
+  "&supdot;": "\u2ABE",
+  "&supdsub;": "\u2AD8",
+  "&supe;": "\u2287",
+  "&supedot;": "\u2AC4",
+  "&suphsol;": "\u27C9",
+  "&suphsub;": "\u2AD7",
+  "&suplarr;": "\u297B",
+  "&supmult;": "\u2AC2",
+  "&supnE;": "\u2ACC",
+  "&supne;": "\u228B",
+  "&supplus;": "\u2AC0",
+  "&supset;": "\u2283",
+  "&supseteq;": "\u2287",
+  "&supseteqq;": "\u2AC6",
+  "&supsetneq;": "\u228B",
+  "&supsetneqq;": "\u2ACC",
+  "&supsim;": "\u2AC8",
+  "&supsub;": "\u2AD4",
+  "&supsup;": "\u2AD6",
+  "&swArr;": "\u21D9",
+  "&swarhk;": "\u2926",
+  "&swarr;": "\u2199",
+  "&swarrow;": "\u2199",
+  "&swnwar;": "\u292A",
+  "&szlig": "\xDF",
+  "&szlig;": "\xDF",
+  "&target;": "\u2316",
+  "&tau;": "\u03C4",
+  "&tbrk;": "\u23B4",
+  "&tcaron;": "\u0165",
+  "&tcedil;": "\u0163",
+  "&tcy;": "\u0442",
+  "&tdot;": "\u20DB",
+  "&telrec;": "\u2315",
+  "&tfr;": "\u{1D531}",
+  "&there4;": "\u2234",
+  "&therefore;": "\u2234",
+  "&theta;": "\u03B8",
+  "&thetasym;": "\u03D1",
+  "&thetav;": "\u03D1",
+  "&thickapprox;": "\u2248",
+  "&thicksim;": "\u223C",
+  "&thinsp;": "\u2009",
+  "&thkap;": "\u2248",
+  "&thksim;": "\u223C",
+  "&thorn": "\xFE",
+  "&thorn;": "\xFE",
+  "&tilde;": "\u02DC",
+  "&times": "\xD7",
+  "&times;": "\xD7",
+  "&timesb;": "\u22A0",
+  "&timesbar;": "\u2A31",
+  "&timesd;": "\u2A30",
+  "&tint;": "\u222D",
+  "&toea;": "\u2928",
+  "&top;": "\u22A4",
+  "&topbot;": "\u2336",
+  "&topcir;": "\u2AF1",
+  "&topf;": "\u{1D565}",
+  "&topfork;": "\u2ADA",
+  "&tosa;": "\u2929",
+  "&tprime;": "\u2034",
+  "&trade;": "\u2122",
+  "&triangle;": "\u25B5",
+  "&triangledown;": "\u25BF",
+  "&triangleleft;": "\u25C3",
+  "&trianglelefteq;": "\u22B4",
+  "&triangleq;": "\u225C",
+  "&triangleright;": "\u25B9",
+  "&trianglerighteq;": "\u22B5",
+  "&tridot;": "\u25EC",
+  "&trie;": "\u225C",
+  "&triminus;": "\u2A3A",
+  "&triplus;": "\u2A39",
+  "&trisb;": "\u29CD",
+  "&tritime;": "\u2A3B",
+  "&trpezium;": "\u23E2",
+  "&tscr;": "\u{1D4C9}",
+  "&tscy;": "\u0446",
+  "&tshcy;": "\u045B",
+  "&tstrok;": "\u0167",
+  "&twixt;": "\u226C",
+  "&twoheadleftarrow;": "\u219E",
+  "&twoheadrightarrow;": "\u21A0",
+  "&uArr;": "\u21D1",
+  "&uHar;": "\u2963",
+  "&uacute": "\xFA",
+  "&uacute;": "\xFA",
+  "&uarr;": "\u2191",
+  "&ubrcy;": "\u045E",
+  "&ubreve;": "\u016D",
+  "&ucirc": "\xFB",
+  "&ucirc;": "\xFB",
+  "&ucy;": "\u0443",
+  "&udarr;": "\u21C5",
+  "&udblac;": "\u0171",
+  "&udhar;": "\u296E",
+  "&ufisht;": "\u297E",
+  "&ufr;": "\u{1D532}",
+  "&ugrave": "\xF9",
+  "&ugrave;": "\xF9",
+  "&uharl;": "\u21BF",
+  "&uharr;": "\u21BE",
+  "&uhblk;": "\u2580",
+  "&ulcorn;": "\u231C",
+  "&ulcorner;": "\u231C",
+  "&ulcrop;": "\u230F",
+  "&ultri;": "\u25F8",
+  "&umacr;": "\u016B",
+  "&uml": "\xA8",
+  "&uml;": "\xA8",
+  "&uogon;": "\u0173",
+  "&uopf;": "\u{1D566}",
+  "&uparrow;": "\u2191",
+  "&updownarrow;": "\u2195",
+  "&upharpoonleft;": "\u21BF",
+  "&upharpoonright;": "\u21BE",
+  "&uplus;": "\u228E",
+  "&upsi;": "\u03C5",
+  "&upsih;": "\u03D2",
+  "&upsilon;": "\u03C5",
+  "&upuparrows;": "\u21C8",
+  "&urcorn;": "\u231D",
+  "&urcorner;": "\u231D",
+  "&urcrop;": "\u230E",
+  "&uring;": "\u016F",
+  "&urtri;": "\u25F9",
+  "&uscr;": "\u{1D4CA}",
+  "&utdot;": "\u22F0",
+  "&utilde;": "\u0169",
+  "&utri;": "\u25B5",
+  "&utrif;": "\u25B4",
+  "&uuarr;": "\u21C8",
+  "&uuml": "\xFC",
+  "&uuml;": "\xFC",
+  "&uwangle;": "\u29A7",
+  "&vArr;": "\u21D5",
+  "&vBar;": "\u2AE8",
+  "&vBarv;": "\u2AE9",
+  "&vDash;": "\u22A8",
+  "&vangrt;": "\u299C",
+  "&varepsilon;": "\u03F5",
+  "&varkappa;": "\u03F0",
+  "&varnothing;": "\u2205",
+  "&varphi;": "\u03D5",
+  "&varpi;": "\u03D6",
+  "&varpropto;": "\u221D",
+  "&varr;": "\u2195",
+  "&varrho;": "\u03F1",
+  "&varsigma;": "\u03C2",
+  "&varsubsetneq;": "\u228A\uFE00",
+  "&varsubsetneqq;": "\u2ACB\uFE00",
+  "&varsupsetneq;": "\u228B\uFE00",
+  "&varsupsetneqq;": "\u2ACC\uFE00",
+  "&vartheta;": "\u03D1",
+  "&vartriangleleft;": "\u22B2",
+  "&vartriangleright;": "\u22B3",
+  "&vcy;": "\u0432",
+  "&vdash;": "\u22A2",
+  "&vee;": "\u2228",
+  "&veebar;": "\u22BB",
+  "&veeeq;": "\u225A",
+  "&vellip;": "\u22EE",
+  "&verbar;": "|",
+  "&vert;": "|",
+  "&vfr;": "\u{1D533}",
+  "&vltri;": "\u22B2",
+  "&vnsub;": "\u2282\u20D2",
+  "&vnsup;": "\u2283\u20D2",
+  "&vopf;": "\u{1D567}",
+  "&vprop;": "\u221D",
+  "&vrtri;": "\u22B3",
+  "&vscr;": "\u{1D4CB}",
+  "&vsubnE;": "\u2ACB\uFE00",
+  "&vsubne;": "\u228A\uFE00",
+  "&vsupnE;": "\u2ACC\uFE00",
+  "&vsupne;": "\u228B\uFE00",
+  "&vzigzag;": "\u299A",
+  "&wcirc;": "\u0175",
+  "&wedbar;": "\u2A5F",
+  "&wedge;": "\u2227",
+  "&wedgeq;": "\u2259",
+  "&weierp;": "\u2118",
+  "&wfr;": "\u{1D534}",
+  "&wopf;": "\u{1D568}",
+  "&wp;": "\u2118",
+  "&wr;": "\u2240",
+  "&wreath;": "\u2240",
+  "&wscr;": "\u{1D4CC}",
+  "&xcap;": "\u22C2",
+  "&xcirc;": "\u25EF",
+  "&xcup;": "\u22C3",
+  "&xdtri;": "\u25BD",
+  "&xfr;": "\u{1D535}",
+  "&xhArr;": "\u27FA",
+  "&xharr;": "\u27F7",
+  "&xi;": "\u03BE",
+  "&xlArr;": "\u27F8",
+  "&xlarr;": "\u27F5",
+  "&xmap;": "\u27FC",
+  "&xnis;": "\u22FB",
+  "&xodot;": "\u2A00",
+  "&xopf;": "\u{1D569}",
+  "&xoplus;": "\u2A01",
+  "&xotime;": "\u2A02",
+  "&xrArr;": "\u27F9",
+  "&xrarr;": "\u27F6",
+  "&xscr;": "\u{1D4CD}",
+  "&xsqcup;": "\u2A06",
+  "&xuplus;": "\u2A04",
+  "&xutri;": "\u25B3",
+  "&xvee;": "\u22C1",
+  "&xwedge;": "\u22C0",
+  "&yacute": "\xFD",
+  "&yacute;": "\xFD",
+  "&yacy;": "\u044F",
+  "&ycirc;": "\u0177",
+  "&ycy;": "\u044B",
+  "&yen": "\xA5",
+  "&yen;": "\xA5",
+  "&yfr;": "\u{1D536}",
+  "&yicy;": "\u0457",
+  "&yopf;": "\u{1D56A}",
+  "&yscr;": "\u{1D4CE}",
+  "&yucy;": "\u044E",
+  "&yuml": "\xFF",
+  "&yuml;": "\xFF",
+  "&zacute;": "\u017A",
+  "&zcaron;": "\u017E",
+  "&zcy;": "\u0437",
+  "&zdot;": "\u017C",
+  "&zeetrf;": "\u2128",
+  "&zeta;": "\u03B6",
+  "&zfr;": "\u{1D537}",
+  "&zhcy;": "\u0436",
+  "&zigrarr;": "\u21DD",
+  "&zopf;": "\u{1D56B}",
+  "&zscr;": "\u{1D4CF}",
+  "&zwj;": "\u200D",
+  "&zwnj;": "\u200C"
+};
+
+// node_modules/postal-mime/dist/esm/text-format.js
+var C1_ENTITY_REPLACEMENTS = /* @__PURE__ */ new Map([
+  [128, 8364],
+  [130, 8218],
+  [131, 402],
+  [132, 8222],
+  [133, 8230],
+  [134, 8224],
+  [135, 8225],
+  [136, 710],
+  [137, 8240],
+  [138, 352],
+  [139, 8249],
+  [140, 338],
+  [142, 381],
+  [145, 8216],
+  [146, 8217],
+  [147, 8220],
+  [148, 8221],
+  [149, 8226],
+  [150, 8211],
+  [151, 8212],
+  [152, 732],
+  [153, 8482],
+  [154, 353],
+  [155, 8250],
+  [156, 339],
+  [158, 382],
+  [159, 376]
+]);
+function decodeHTMLEntities(str) {
+  return str.replace(/&(#\d+|#x[a-f0-9]+|[a-z]+\d*);?/gi, (match2, entity) => {
+    if (typeof htmlEntities[match2] === "string") {
+      return htmlEntities[match2];
+    }
+    if (entity.charAt(0) !== "#" || match2.charAt(match2.length - 1) !== ";") {
+      return match2;
+    }
+    let codePoint;
+    if (entity.charAt(1).toLowerCase() === "x") {
+      codePoint = parseInt(entity.slice(2), 16);
+    } else {
+      codePoint = parseInt(entity.slice(1), 10);
+    }
+    let output = "";
+    if (codePoint === 0 || codePoint >= 55296 && codePoint <= 57343 || codePoint > 1114111) {
+      return "\uFFFD";
+    }
+    codePoint = C1_ENTITY_REPLACEMENTS.get(codePoint) ?? codePoint;
+    if (codePoint > 65535) {
+      codePoint -= 65536;
+      output += String.fromCharCode(codePoint >>> 10 & 1023 | 55296);
+      codePoint = 56320 | codePoint & 1023;
+    }
+    output += String.fromCharCode(codePoint);
+    return output;
+  });
+}
+var hexByte = (value) => value.toString(16).toUpperCase().padStart(2, "0");
+function escapeHtml(str) {
+  return str.trim().replace(/[<>"'?&]/g, (c) => "&#x" + hexByte(c.charCodeAt(0)) + ";");
+}
+var MAILTO_UNSAFE = /[^A-Za-z0-9\-._~!$'()*+,;:@]+/g;
+var PERCENT_ENCODED = Array.from({ length: 256 }, (_, byte) => "%" + hexByte(byte));
+function encodeMailto(address) {
+  return address.replace(MAILTO_UNSAFE, (run) => Array.from(textEncoder.encode(run), (byte) => PERCENT_ENCODED[byte]).join(""));
+}
+function textToHtml(str) {
+  let html = escapeHtml(str).replace(/\n/g, "<br />");
+  return "<div>" + html + "</div>";
+}
+function createFinder(str, regex) {
+  let searchedFrom = Infinity;
+  let found = null;
+  return (pos) => {
+    if (pos < searchedFrom || found && pos > found.index) {
+      regex.lastIndex = pos;
+      found = regex.exec(str);
+      searchedFrom = pos;
+    }
+    return found;
+  };
+}
+function throughLastTag(str, process) {
+  const end = str.lastIndexOf(">") + 1;
+  return process(str.slice(0, end)) + str.slice(end);
+}
+function replaceClosedTags(str, pattern, replacement) {
+  return throughLastTag(str, (head) => head.replace(pattern, replacement));
+}
+function replaceTags(str, prefix, pattern, replacement) {
+  const parts = [];
+  let copied = 0;
+  let searchFrom = 0;
+  while (true) {
+    prefix.lastIndex = searchFrom;
+    const candidate = prefix.exec(str);
+    if (!candidate) {
+      break;
+    }
+    const start = candidate.index;
+    const gt = str.indexOf(">", start);
+    if (gt < 0) {
+      break;
+    }
+    pattern.lastIndex = start;
+    const match2 = pattern.exec(str);
+    if (!match2) {
+      searchFrom = gt + 1;
+      continue;
+    }
+    parts.push(str.slice(copied, start), replacement(...match2));
+    copied = searchFrom = start + match2[0].length;
+  }
+  parts.push(str.slice(copied));
+  return parts.join("");
+}
+function replaceBlocks(str, open, openToGt, close, closeToGt, replacement) {
+  const nextGt = createFinder(str, />/g);
+  const nextClose = createFinder(str, close);
+  const parts = [];
+  let copied = 0;
+  let searchFrom = 0;
+  while (true) {
+    open.lastIndex = searchFrom;
+    const opener = open.exec(str);
+    if (!opener) {
+      break;
+    }
+    const start = opener.index;
+    searchFrom = start + 1;
+    let from = start + opener[0].length;
+    if (openToGt) {
+      const gt = nextGt(from);
+      if (!gt) {
+        break;
+      }
+      from = gt.index + 1;
+    }
+    const closer = nextClose(from);
+    if (!closer) {
+      break;
+    }
+    let end = closer.index + closer[0].length;
+    if (closeToGt) {
+      const gt = nextGt(end);
+      if (!gt) {
+        break;
+      }
+      end = gt.index + 1;
+    }
+    parts.push(str.slice(copied, start), replacement);
+    copied = searchFrom = end;
+  }
+  parts.push(str.slice(copied));
+  return parts.join("");
+}
+function stripThroughLastTag(str, prefix) {
+  const limit = str.lastIndexOf(">");
+  let last = -1;
+  prefix.lastIndex = 0;
+  let match2;
+  while ((match2 = prefix.exec(str)) && match2.index < limit) {
+    last = match2.index;
+  }
+  return last < 0 ? str : str.slice(str.indexOf(">", last) + 1);
+}
+function stripFromFirstTag(str, prefix) {
+  prefix.lastIndex = 0;
+  const match2 = prefix.exec(str);
+  return match2 && match2.index < str.lastIndexOf(">") ? str.slice(0, match2.index) : str;
+}
+function htmlToText(str) {
+  str = str.replace(/\r\n|[\n\r\u2028\u2029]/g, "");
+  str = replaceBlocks(str, /<!--/g, false, /-->/g, false, " ");
+  str = replaceClosedTags(str, /<br\b[^>]*>/gi, "\n");
+  str = replaceClosedTags(str, /<\/?(p|div|table|tr|td|th)\b[^>]*>/gi, "\n\n");
+  str = replaceBlocks(str, /<script\b/gi, true, /<\/script\b/gi, true, " ");
+  str = replaceBlocks(str, /<style\b/gi, true, /<\/style\b/gi, true, " ");
+  str = stripThroughLastTag(str, /<body\b/gi);
+  str = stripThroughLastTag(str, /<\/head\b/gi);
+  str = stripThroughLastTag(str, /<!doctype\b/gi);
+  str = stripFromFirstTag(str, /<\/body\b/gi);
+  str = stripFromFirstTag(str, /<\/html\b/gi);
+  str = throughLastTag(str, (head) => replaceTags(head, /<a\b/gi, /<a\b[^>]*href\s*=\s*["']?([^\s"']+)[^>]*>/iy, (match2, href) => ` (${href}) `));
+  str = replaceClosedTags(str, /<\/?(span|em|i|strong|b|u|a)\b[^>]*>/gi, "");
+  str = replaceTags(str, /<li\b/gi, /<li\b[^>]*>[\n\u0001\s]*/iy, () => "* ");
+  str = replaceClosedTags(str, /<hr\b[^>]*>/g, "\n-------------\n");
+  str = replaceClosedTags(str, /<[^>]*>/g, " ");
+  str = str.replace(/\u0001/g, "\n").replace(/[ \t]+/g, " ").replace(/^\s+$/gm, "").replace(/\n\n+/g, "\n\n").replace(/^\n+/, "\n").replace(/\n+$/, "\n");
+  str = decodeHTMLEntities(str);
+  return str;
+}
+var dateFormatter = null;
+function formatDate(date) {
+  if (typeof Intl === "undefined") {
+    return date;
+  }
+  const parsed = new Date(date);
+  if (isNaN(parsed.getTime())) {
+    return date;
+  }
+  dateFormatter ??= new Intl.DateTimeFormat("default", {
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+    hour12: false
+  });
+  return dateFormatter.format(parsed);
+}
+function formatTextAddress(address) {
+  return (address.name ? [address.name, `<${address.address}>`] : [address.address]).join(" ");
+}
+function formatTextAddresses(addresses) {
+  let parts = [];
+  let processAddress = (address, partCounter) => {
+    if (partCounter) {
+      parts.push(", ");
+    }
+    if (address.group) {
+      let groupStart = `${address.name}:`;
+      let groupEnd = `;`;
+      parts.push(groupStart);
+      address.group.forEach(processAddress);
+      parts.push(groupEnd);
+    } else {
+      parts.push(formatTextAddress(address));
+    }
+  };
+  addresses.forEach(processAddress);
+  return parts.join("");
+}
+function formatHtmlAddress(address) {
+  return `<a href="mailto:${escapeHtml(encodeMailto(address.address))}" class="postal-email-address">${escapeHtml(address.name || `<${address.address}>`)}</a>`;
+}
+function formatHtmlAddresses(addresses) {
+  let parts = [];
+  let processAddress = (address, partCounter) => {
+    if (partCounter) {
+      parts.push('<span class="postal-email-address-separator">, </span>');
+    }
+    if (address.group) {
+      let groupStart = `<span class="postal-email-address-group">${escapeHtml(address.name)}:</span>`;
+      let groupEnd = `<span class="postal-email-address-group">;</span>`;
+      parts.push(groupStart);
+      address.group.forEach(processAddress);
+      parts.push(groupEnd);
+    } else {
+      parts.push(formatHtmlAddress(address));
+    }
+  };
+  addresses.forEach(processAddress);
+  return parts.join(" ");
+}
+function foldLines(str, lineLength, afterSpace) {
+  str = (str || "").toString();
+  lineLength = lineLength || 76;
+  let pos = 0, len = str.length, result = "", line, match2;
+  while (pos < len) {
+    line = str.slice(pos, pos + lineLength);
+    if (line.length < lineLength) {
+      result += line;
+      break;
+    }
+    if (match2 = line.match(/^[^\n\r]*(\r?\n|\r)/)) {
+      line = match2[0];
+      result += line;
+      pos += line.length;
+      continue;
+    } else if ((match2 = line.match(/(\s+)[^\s]*$/)) && match2[0].length - (afterSpace ? (match2[1] || "").length : 0) < line.length) {
+      line = line.slice(0, line.length - (match2[0].length - (afterSpace ? (match2[1] || "").length : 0)));
+    } else if (match2 = str.slice(pos + line.length).match(/^[^\s]+(\s*)/)) {
+      line = line + match2[0].slice(0, match2[0].length - (!afterSpace ? (match2[1] || "").length : 0));
+    }
+    result += line;
+    pos += line.length;
+    if (pos < len) {
+      result += "\r\n";
+    }
+  }
+  return result;
+}
+function formatTextHeader(message) {
+  let rows = [];
+  if (message.from) {
+    rows.push({ key: "From", val: formatTextAddresses([message.from]) });
+  }
+  if (message.subject) {
+    rows.push({ key: "Subject", val: message.subject });
+  }
+  if (message.date) {
+    rows.push({ key: "Date", val: formatDate(message.date) });
+  }
+  if (message.to && message.to.length) {
+    rows.push({ key: "To", val: formatTextAddresses(message.to) });
+  }
+  if (message.cc && message.cc.length) {
+    rows.push({ key: "Cc", val: formatTextAddresses(message.cc) });
+  }
+  if (message.bcc && message.bcc.length) {
+    rows.push({ key: "Bcc", val: formatTextAddresses(message.bcc) });
+  }
+  let maxKeyLength = rows.map((r) => r.key.length).reduce((acc, cur) => {
+    return cur > acc ? cur : acc;
+  }, 0);
+  const lines = rows.flatMap((row) => {
+    let sepLen = maxKeyLength - row.key.length;
+    let prefix = `${row.key}: ${" ".repeat(sepLen)}`;
+    let emptyPrefix = `${" ".repeat(row.key.length + 1)} ${" ".repeat(sepLen)}`;
+    let foldedLines = foldLines(row.val, 80, true).split(/\r?\n/).map((line) => line.trim());
+    return foldedLines.map((line, i) => `${i ? emptyPrefix : prefix}${line}`);
+  });
+  let maxLineLength = lines.map((r) => r.length).reduce((acc, cur) => {
+    return cur > acc ? cur : acc;
+  }, 0);
+  let lineMarker = "-".repeat(maxLineLength);
+  let template = `
+${lineMarker}
+${lines.join("\n")}
+${lineMarker}
+`;
+  return template;
+}
+function formatHtmlHeader(message) {
+  let rows = [];
+  if (message.from) {
+    rows.push(
+      // through the plural formatter, because `From:` may hold RFC 5322 group syntax
+      // and a group has no address of its own
+      `<div class="postal-email-header-key">From</div><div class="postal-email-header-value">${formatHtmlAddresses([message.from])}</div>`
+    );
+  }
+  if (message.subject) {
+    rows.push(`<div class="postal-email-header-key">Subject</div><div class="postal-email-header-value postal-email-header-subject">${escapeHtml(message.subject)}</div>`);
+  }
+  if (message.date) {
+    rows.push(`<div class="postal-email-header-key">Date</div><div class="postal-email-header-value postal-email-header-date" data-date="${escapeHtml(message.date)}">${escapeHtml(formatDate(message.date))}</div>`);
+  }
+  if (message.to && message.to.length) {
+    rows.push(`<div class="postal-email-header-key">To</div><div class="postal-email-header-value">${formatHtmlAddresses(message.to)}</div>`);
+  }
+  if (message.cc && message.cc.length) {
+    rows.push(`<div class="postal-email-header-key">Cc</div><div class="postal-email-header-value">${formatHtmlAddresses(message.cc)}</div>`);
+  }
+  if (message.bcc && message.bcc.length) {
+    rows.push(`<div class="postal-email-header-key">Bcc</div><div class="postal-email-header-value">${formatHtmlAddresses(message.bcc)}</div>`);
+  }
+  let template = `<div class="postal-email-header">${rows.length ? '<div class="postal-email-header-row">' : ""}${rows.join('</div>\n<div class="postal-email-header-row">')}${rows.length ? "</div>" : ""}</div>`;
+  return template;
+}
+
+// node_modules/postal-mime/dist/esm/address-parser.js
+var ATOM = 1;
+var QUOTED = 2;
+var LITERAL = 3;
+var ODD = 4;
+var BAD = 5;
+var GAP_WSP = 1;
+var GAP_COMMENT = 2;
+var GAP_HARD = 4;
+var GAP_CONTROL = 8;
+var AT = 64;
+var DOT = 46;
+var LT = 60;
+var GT = 62;
+var COMMA = 44;
+var COLON = 58;
+var SEMICOLON = 59;
+var SPECIALS = '()<>[]:;@\\,."';
+var ODD_CHAR = /[\s\u0080-\u009f\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/;
+var LITERAL_CHAR = /[A-Za-z0-9.:-]/;
+var DOT_ATOM = /^[^\s"(),.:;<>@[\\\]\x00-\x1f\x7f]+(?:\.[^\s"(),.:;<>@[\\\]\x00-\x1f\x7f]+)*$/;
+var CONTROL_CHAR = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+function isDotAtom(text) {
+  return DOT_ATOM.test(text) && !ODD_CHAR.test(text);
+}
+function quoteString(value) {
+  return '"' + value.replace(/["\\]/g, "\\$&") + '"';
+}
+var Tokens = class {
+  constructor(str) {
+    this.count = 0;
+    this.tail = 0;
+    this.slots = new Int32Array(32);
+    this.comments = [];
+    this.str = str;
+  }
+  push(kind, start, end, gap) {
+    const at = this.count * 4;
+    if (at + 4 > this.slots.length) {
+      const grown = new Int32Array(this.slots.length * 2);
+      grown.set(this.slots);
+      this.slots = grown;
+    }
+    this.slots[at] = kind;
+    this.slots[at + 1] = start;
+    this.slots[at + 2] = end;
+    this.slots[at + 3] = gap;
+    this.count++;
+  }
+  kind(i) {
+    return i < this.count ? this.slots[i * 4] : 0;
+  }
+  start(i) {
+    return this.slots[i * 4 + 1];
+  }
+  end(i) {
+    return this.slots[i * 4 + 2];
+  }
+  gap(i) {
+    return i < this.count ? this.slots[i * 4 + 3] : this.tail;
+  }
+  text(i) {
+    return this.str.slice(this.start(i), this.end(i));
+  }
+};
+function foldLength(str, i) {
+  if (str.charCodeAt(i) === 13 && str.charCodeAt(i + 1) !== 10) {
+    return 0;
+  }
+  const next = str.charCodeAt(i) === 13 ? i + 2 : i + 1;
+  const code = str.charCodeAt(next);
+  return code === 32 || code === 9 ? next - i : 0;
+}
+function skipDelimited(str, i) {
+  const quoted = str.charCodeAt(i) === 34;
+  let depth = 1;
+  for (i++; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code === 92) {
+      i++;
+    } else if (quoted ? code === 34 : code === 41) {
+      if (!--depth) {
+        return i + 1;
+      }
+    } else if (!quoted && code === 40) {
+      depth++;
+    }
+  }
+  return -1;
+}
+function skipLiteral(str, i) {
+  const inner = (at) => {
+    while (str[at] === " " || str[at] === "	") {
+      at++;
+    }
+    return at;
+  };
+  const from = inner(i + 1);
+  let to = from;
+  while (to < str.length && LITERAL_CHAR.test(str[to])) {
+    to++;
+  }
+  const close = inner(to);
+  return to > from && str[close] === "]" ? close + 1 : -1;
+}
+function hasHardBreak(str, from, to) {
+  for (let i = from; i < to; i++) {
+    const code = str.charCodeAt(i);
+    if (code === 13 || code === 10) {
+      const fold = foldLength(str, i);
+      if (!fold) {
+        return true;
+      }
+      i += fold - 1;
+    } else if (code < 32 && code !== 9 || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+function tokenize(str) {
+  const tokens = new Tokens(str);
+  const len = str.length;
+  let gap = 0;
+  let i = 0;
+  const push = (kind, end) => {
+    tokens.push(kind, i, end, gap);
+    gap = 0;
+    i = end;
+  };
+  while (i < len) {
+    const code = str.charCodeAt(i);
+    if (code === 32 || code === 9) {
+      gap |= GAP_WSP;
+      i++;
+    } else if (code === 13 || code === 10) {
+      const fold = foldLength(str, i);
+      gap |= fold ? GAP_WSP : GAP_WSP | GAP_HARD;
+      i += fold || 1;
+    } else if (code < 32 || code === 127) {
+      gap |= GAP_HARD | GAP_CONTROL;
+      i++;
+    } else if (code === 40) {
+      const end = skipDelimited(str, i);
+      if (end < 0) {
+        push(BAD, len);
+      } else {
+        tokens.comments.push(tokens.count, i, end);
+        gap |= hasHardBreak(str, i, end) ? GAP_COMMENT | GAP_HARD : GAP_COMMENT;
+        i = end;
+      }
+    } else if (code === 34) {
+      const end = skipDelimited(str, i);
+      push(end < 0 ? BAD : QUOTED, end < 0 ? len : end);
+    } else if (code === 91 && tokens.count && tokens.kind(tokens.count - 1) === AT) {
+      const end = skipLiteral(str, i);
+      push(end < 0 ? code : LITERAL, end < 0 ? i + 1 : end);
+    } else if (SPECIALS.includes(str[i])) {
+      push(code, i + 1);
+    } else {
+      const odd = code >= 128 && ODD_CHAR.test(str[i]);
+      let end = i + 1;
+      while (end < len) {
+        const next = str.charCodeAt(end);
+        if (next <= 32 || next === 127 || SPECIALS.includes(str[end]) || (next >= 128 && ODD_CHAR.test(str[end])) !== odd) {
+          break;
+        }
+        end++;
+      }
+      push(odd ? ODD : ATOM, end);
+    }
+  }
+  tokens.tail = gap;
+  return tokens;
+}
+function unquote(text) {
+  return text.slice(1, -1).replace(/\\([\s\S])/g, "$1").replace(/\r?\n(?=[ \t])/g, "").replace(/[\r\n]+/g, " ").replace(/[\x00-\x08\x0b-\x1f\x7f]+/g, "");
+}
+function collapse(text) {
+  return text.replace(/[\x00-\x08\x0e-\x1f\x7f]+/g, "").replace(/\s+/g, " ").trim();
+}
+function changesWhenMapped(spec) {
+  if (!/[^\x00-\x7f]/.test(spec.local + spec.domain)) {
+    return false;
+  }
+  const map = (text) => text.replace(/[^\x00-\x7f]/gu, (char) => char.normalize("NFKC"));
+  const delimiters = map((spec.local + spec.domain).replace(/[\x00-\x7f]+/g, ""));
+  const domain = map(spec.domain).replace(/\p{Default_Ignorable_Code_Point}+/gu, "").replace(/\u3002/g, ".");
+  return /[\s"(),:;<>@[\\\]]/.test(delimiters) || /^\.|\.\.|\.$/.test(domain);
+}
+var Parser = class {
+  constructor(str) {
+    this.commentAt = 0;
+    this.tokens = tokenize(str);
+  }
+  /** Gap in front of a token of a range, there is none past the end of it */
+  gapWithin(i, to) {
+    return i < to ? this.tokens.gap(i) : 0;
+  }
+  /** local-part = word *("." word), up to and with the '@'. Doubled and trailing dots are read over when all words are atoms */
+  localPart(i, to) {
+    const t = this.tokens;
+    const words = [];
+    let gaps = 0;
+    let quoted = false;
+    let doubledDots = false;
+    for (; ; ) {
+      const kind = i < to ? t.kind(i) : 0;
+      if (kind === ATOM || kind === QUOTED) {
+        if (kind === QUOTED && hasHardBreak(t.str, t.start(i), t.end(i))) {
+          return null;
+        }
+        quoted = quoted || kind === QUOTED;
+        words.push(kind === QUOTED ? unquote(t.text(i)) : t.text(i));
+        gaps |= this.gapWithin(++i, to);
+      } else if (words.length && (kind === DOT || kind === AT)) {
+        words.push("");
+        doubledDots = true;
+      } else {
+        return null;
+      }
+      const separator = i < to ? t.kind(i) : 0;
+      if (separator !== DOT && separator !== AT || doubledDots && quoted) {
+        return null;
+      }
+      gaps |= this.gapWithin(++i, to);
+      if (separator === AT) {
+        const local = words.join(".");
+        return {
+          next: i,
+          text: doubledDots || isDotAtom(local) ? local : quoteString(local),
+          gaps,
+          tolerated: doubledDots
+        };
+      }
+    }
+  }
+  /** domain = domain-literal / atom *("." atom). A dot at the very end of the range is read over */
+  domain(i, to) {
+    const t = this.tokens;
+    if (i < to && t.kind(i) === LITERAL) {
+      return { next: i + 1, text: t.text(i).replace(/[ \t]+/g, ""), gaps: 0, tolerated: false };
+    }
+    let text = "";
+    let gaps = 0;
+    while (i < to && t.kind(i) === ATOM) {
+      text += t.text(i++);
+      if (i >= to || t.kind(i) !== DOT) {
+        return { next: i, text, gaps, tolerated: false };
+      }
+      gaps |= t.gap(i);
+      if (i + 1 === to && !t.gap(i)) {
+        return { next: to, text, gaps, tolerated: true };
+      }
+      text += ".";
+      gaps |= this.gapWithin(++i, to);
+    }
+    return null;
+  }
+  /**
+   * addr-spec = local-part "@" domain (RFC 5322 3.4.1), obs-local-part and obs-domain included.
+   * The one definition of an address: every form goes through here. null when it does not match.
+   */
+  addrSpec(from, to) {
+    const local = this.localPart(from, to);
+    const domain = local && this.domain(local.next, to);
+    if (!local || !domain) {
+      return null;
+    }
+    const gaps = local.gaps | domain.gaps;
+    const tolerated = local.tolerated || domain.tolerated;
+    if (gaps & GAP_HARD || tolerated && (gaps || local.text.startsWith('"'))) {
+      return null;
+    }
+    return { next: domain.next, local: local.text, domain: domain.text, compact: !gaps, tolerated };
+  }
+  /** Narrows a range to what is left once the invisible characters at its edges are taken off */
+  trim(from, to) {
+    const t = this.tokens;
+    while (from < to && t.kind(from) === ODD) {
+      from++;
+    }
+    while (to > from && t.kind(to - 1) === ODD) {
+      to--;
+    }
+    return [from, to];
+  }
+  /** The addr-spec that takes up all of a range, null when there is none */
+  whole(from, to) {
+    const spec = this.addrSpec(from, to);
+    return spec && spec.next === to && !changesWhenMapped(spec) ? spec : null;
+  }
+  /**
+   * Start of the last '@' of a range together with what is written up against the front of it,
+   * -1 unless whitespace parts it from a word in front
+   */
+  lastWordWithAt(from, to) {
+    const t = this.tokens;
+    let start = to - 1;
+    while (start >= from && t.kind(start) !== AT) {
+      start--;
+    }
+    while (start > from && !t.gap(start) && [ATOM, QUOTED, DOT].includes(t.kind(start - 1))) {
+      start--;
+    }
+    const parted = start > from && t.gap(start) & GAP_WSP && !(t.gap(start) & GAP_HARD);
+    return parted && [ATOM, QUOTED, LITERAL].includes(t.kind(start - 1)) ? start : -1;
+  }
+  /**
+   * Reads a range that has to be an address as a whole, loose words in front of it aside
+   *
+   * @return The address with the range of the words in front of it, null when there is none
+   */
+  content(first, end) {
+    const [from, to] = this.trim(first, end);
+    const spec = this.whole(from, to);
+    if (spec) {
+      return { address: `${spec.local}@${spec.domain}`, leadFrom: from, leadTo: from };
+    }
+    const start = this.lastWordWithAt(from, to);
+    const last = start > from ? this.whole(start, to) : null;
+    if (!last || !last.compact || last.tolerated) {
+      return null;
+    }
+    const address = `${last.local}@${last.domain}`;
+    if (!this.namesDomain(from, start)) {
+      return { address, leadFrom: from, leadTo: start };
+    }
+    return this.onlyRepeats(from, start, last) ? { address, leadFrom: start, leadTo: start } : null;
+  }
+  /** Whether unquoted text holds an '@' with something behind it a reader could take for a domain */
+  namesDomain(from, to) {
+    const t = this.tokens;
+    for (let i = from; i < to; i++) {
+      if (t.kind(i) === AT && i + 1 < to) {
+        return true;
+      }
+    }
+    return false;
+  }
+  /** Whether a range holds nothing but '>' */
+  onlyClosers(from, to) {
+    while (from < to && this.tokens.kind(from) === GT) {
+      from++;
+    }
+    return from === to;
+  }
+  /** Whether a range only spells an address again, any number of times */
+  onlyRepeats(from, to, spec) {
+    while (from < to) {
+      const again = this.addrSpec(from, to);
+      if (!again || !again.compact || again.local !== spec.local || again.domain !== spec.domain) {
+        return false;
+      }
+      from = again.next;
+    }
+    return true;
+  }
+  /** obs-route = *(CFWS / ",") "@" domain *("," [CFWS] ["@" domain]) ":" (RFC 5322 4.4). Offset past the ':', or i when there is none */
+  route(i) {
+    const t = this.tokens;
+    let at = i;
+    let seen = false;
+    for (; ; ) {
+      if (t.kind(at) === COMMA) {
+        at++;
+      } else if (t.kind(at) === AT) {
+        seen = true;
+        at++;
+        if (t.kind(at) === LITERAL) {
+          at++;
+        } else {
+          while (t.kind(at) === ATOM) {
+            at++;
+            if (t.kind(at) !== DOT) {
+              break;
+            }
+            at++;
+          }
+        }
+      } else {
+        return seen && t.kind(at) === COLON ? at + 1 : i;
+      }
+    }
+  }
+  /** Display text of a range: words as they stand, quotes and comments taken out */
+  name(from, to, brackets = true) {
+    const t = this.tokens;
+    const parts = [];
+    for (let i = from; i < to; i++) {
+      if (i > from && t.gap(i) & (GAP_WSP | GAP_COMMENT)) {
+        parts.push(" ");
+      }
+      if (brackets || t.kind(i) !== LT && t.kind(i) !== GT) {
+        parts.push(t.kind(i) === QUOTED ? unquote(t.text(i)) : t.text(i).replace(/\s+/g, " "));
+      }
+    }
+    return parts.join("").trim();
+  }
+  /** Comments of the entry that ends at token `to`. The cursor only moves forward */
+  comments(to) {
+    const list = this.tokens.comments;
+    const found = [];
+    while (this.commentAt < list.length && list[this.commentAt] <= to) {
+      found.push(collapse(unquote(this.tokens.str.slice(list[this.commentAt + 1], list[this.commentAt + 2]))));
+      this.commentAt += 3;
+    }
+    return found.filter((text) => text).join(" ");
+  }
+  /** The field as written between two separators */
+  source(from, to) {
+    const t = this.tokens;
+    return t.str.slice(from ? t.end(from - 1) : 0, to < t.count ? t.start(to) : t.str.length);
+  }
+  /** An entry that names no mailbox, its text is kept as the name */
+  refuse(from, to, comment) {
+    const raw = this.source(from, to);
+    if (from < to && raw.includes("@")) {
+      return { address: "", name: CONTROL_CHAR.test(raw) ? this.controlledName(from, to) : collapse(raw) };
+    }
+    return { address: "", name: this.name(from, to, false) || comment };
+  }
+  /** Whether a range, or a gap at its edges, holds a control character. Comments do not count */
+  hasControl(from, to) {
+    const t = this.tokens;
+    for (let i = from; i <= to; i++) {
+      if (t.gap(i) & GAP_CONTROL || i < to && t.kind(i) === QUOTED && CONTROL_CHAR.test(t.text(i))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  /** Name of an entry that is refused for a control character. Cleaned, its address would look like a valid one */
+  controlledName(from, to) {
+    const [first, last] = this.trim(from, to);
+    const start = this.brackets(from, to)?.nameTo ?? this.lastWordWithAt(first, last);
+    const name = this.name(from, start < 0 ? to : start);
+    return decodeWords(name).includes("@") ? "" : name;
+  }
+  /** Finds the last '<' of an entry and what belongs to it, null when the entry has no '<' */
+  brackets(from, to) {
+    const t = this.tokens;
+    let open = to - 1;
+    while (open >= from && t.kind(open) !== LT) {
+      open--;
+    }
+    if (open < from) {
+      return null;
+    }
+    let nameTo = open;
+    while (nameTo > from && t.kind(nameTo - 1) === LT) {
+      nameTo--;
+    }
+    const start = this.route(open + 1);
+    let close = start;
+    while (close < to && t.kind(close) !== GT) {
+      close++;
+    }
+    let next = close;
+    while (next < to && (t.kind(next) === GT || t.kind(next) === ODD)) {
+      next++;
+    }
+    return { nameTo, start, close, next };
+  }
+  /** The mailbox of an entry with angle brackets, null when it names none */
+  bracketed({ nameTo, start, close, next }, from, to) {
+    if (next < to || close === to && to !== this.tokens.count) {
+      return null;
+    }
+    const read = this.content(start, close);
+    if (!read || !this.namesDomain(from, nameTo)) {
+      return read;
+    }
+    const named = this.content(from, nameTo)?.address;
+    return named === read.address || named === `'${read.address}'` ? read : null;
+  }
+  entry(from, to, comment) {
+    if (from < to && this.tokens.kind(to - 1) === BAD) {
+      return this.refuse(from, to, comment);
+    }
+    const brackets = this.brackets(from, to);
+    if (!brackets && isEncodedWordsOnly(this.source(from, to).trim())) {
+      return { address: "", name: collapse(this.source(from, to)) };
+    }
+    if (this.hasControl(brackets ? brackets.start : from, brackets ? brackets.close : to)) {
+      return { address: "", name: this.controlledName(from, to) };
+    }
+    const read = brackets ? this.bracketed(brackets, from, to) : this.content(from, to);
+    if (!read) {
+      return this.refuse(from, to, comment);
+    }
+    const words = [brackets ? this.name(from, brackets.nameTo) : "", this.name(read.leadFrom, read.leadTo)];
+    const name = words.filter((text) => text).join(" ") || comment;
+    return { address: read.address, name: name === read.address ? "" : name };
+  }
+  /** address-list, obs-addr-list, group, and ';' as a separator outside of groups */
+  list() {
+    const t = this.tokens;
+    const result = [];
+    let group = null;
+    let from = 0;
+    let phrase = true;
+    let afterGroup = false;
+    let fragments = [];
+    for (let i = 0; i <= t.count; i++) {
+      const kind = t.kind(i);
+      if (i < t.count) {
+        if (kind === LT) {
+          phrase = false;
+          i = this.route(i + 1) - 1;
+          continue;
+        } else if (kind !== COMMA && kind !== SEMICOLON && (kind !== COLON || !phrase)) {
+          phrase = phrase && kind !== AT;
+          continue;
+        }
+      }
+      const comment = this.comments(i);
+      const target = group ? group.group : result;
+      if (kind === COLON) {
+        fragments = [];
+        if (!group) {
+          group = { name: this.name(from, i) || comment, group: [] };
+          result.push(group);
+        }
+        afterGroup = false;
+      } else if (i > from && result.length && this.onlyClosers(from, i)) {
+        fragments = [];
+      } else if (i > from || comment && !afterGroup) {
+        const entry = this.entry(from, i, comment);
+        if (entry.address && entry.name && fragments.length && t.kind(from) !== LT) {
+          entry.name = fragments.map((fragment) => fragment.name).concat(entry.name).join(", ");
+          target.length -= fragments.length;
+        }
+        if (entry.address || !entry.name || this.source(from, i).includes("@")) {
+          fragments = [];
+        } else {
+          fragments.push(entry);
+        }
+        target.push(entry);
+        afterGroup = false;
+      }
+      if (kind === SEMICOLON && group) {
+        group = null;
+        fragments = [];
+        afterGroup = true;
+      }
+      from = i + 1;
+      phrase = true;
+    }
+    return result;
+  }
+};
+function decodeName(entry) {
+  const name = decodeWords(entry.name);
+  return { address: entry.address, name: name === entry.address ? "" : name };
+}
+function addressParser(str, options) {
+  const list = new Parser((str || "").toString()).list();
+  if (options?.flatten) {
+    return list.flatMap((entry) => entry.group ? entry.group.map(decodeName) : [decodeName(entry)]);
+  }
+  return list.map((entry) => entry.group ? { name: decodeWords(entry.name), group: entry.group.map(decodeName) } : decodeName(entry));
+}
+var address_parser_default = addressParser;
+
+// node_modules/postal-mime/dist/esm/base64-encoder.js
+function base64ArrayBuffer(arrayBuffer) {
+  let base64 = "";
+  const encodings = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const bytes = new Uint8Array(arrayBuffer);
+  const byteLength = bytes.byteLength;
+  const byteRemainder = byteLength % 3;
+  const mainLength = byteLength - byteRemainder;
+  let a, b, c, d;
+  let chunk;
+  for (let i = 0; i < mainLength; i = i + 3) {
+    chunk = bytes[i] << 16 | bytes[i + 1] << 8 | bytes[i + 2];
+    a = (chunk & 16515072) >> 18;
+    b = (chunk & 258048) >> 12;
+    c = (chunk & 4032) >> 6;
+    d = chunk & 63;
+    base64 += encodings[a] + encodings[b] + encodings[c] + encodings[d];
+  }
+  if (byteRemainder === 1) {
+    chunk = bytes[mainLength];
+    a = (chunk & 252) >> 2;
+    b = (chunk & 3) << 4;
+    base64 += encodings[a] + encodings[b] + "==";
+  } else if (byteRemainder === 2) {
+    chunk = bytes[mainLength] << 8 | bytes[mainLength + 1];
+    a = (chunk & 64512) >> 10;
+    b = (chunk & 1008) >> 4;
+    c = (chunk & 15) << 2;
+    base64 += encodings[a] + encodings[b] + encodings[c] + "=";
+  }
+  return base64;
+}
+
+// node_modules/postal-mime/dist/esm/otp-token.js
+var MAX_FIELD_LENGTH = 8192;
+var NUMBER = /-?(?:\d{1,12}\.\d{1,3}|\d{1,15})/y;
+var STRING = /"((?:[\x20\x21\x23-\x5b\x5d-\x7e]|\\["\\])*)"/y;
+var TOKEN = /[A-Za-z*][!#$%&'*+\-.^_`|~0-9A-Za-z:/]*/y;
+var BYTE_SEQUENCE = /:[A-Za-z0-9+/=]*:/y;
+var BOOLEAN = /\?[01]/y;
+var DATE = /@-?\d{1,15}/y;
+var DISPLAY_STRING = /%"((?:[\x20\x21\x23\x24\x26-\x7e]|%[0-9a-f]{2})*)"/y;
+var KEY = /[a-z*][a-z0-9_\-.*]*/y;
+var SPACES = / */y;
+function match(cursor, re) {
+  re.lastIndex = cursor.pos;
+  const result = re.exec(cursor.input);
+  if (result) {
+    cursor.pos = re.lastIndex;
+  }
+  return result;
+}
+function parseString(cursor) {
+  const result = match(cursor, STRING);
+  return result && result[1].replace(/\\(["\\])/g, "$1");
+}
+function isDisplayString(cursor) {
+  const result = match(cursor, DISPLAY_STRING);
+  if (!result) {
+    return false;
+  }
+  try {
+    decodeURIComponent(result[1]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function parseBareItem(cursor) {
+  const c = cursor.input.charAt(cursor.pos);
+  switch (c) {
+    case '"':
+      return parseString(cursor) ?? false;
+    case ":":
+      return !!match(cursor, BYTE_SEQUENCE);
+    case "?":
+      return !!match(cursor, BOOLEAN);
+    case "@":
+      return !!match(cursor, DATE);
+    case "%":
+      return isDisplayString(cursor);
+  }
+  return !!match(cursor, c === "-" || c >= "0" && c <= "9" ? NUMBER : TOKEN);
+}
+function parseStringItem(value) {
+  const cursor = { input: value, pos: 0 };
+  match(cursor, SPACES);
+  const item = parseString(cursor);
+  if (item === null) {
+    return null;
+  }
+  const params = /* @__PURE__ */ new Map();
+  while (cursor.input[cursor.pos] === ";") {
+    cursor.pos++;
+    match(cursor, SPACES);
+    const key = match(cursor, KEY);
+    if (!key) {
+      return null;
+    }
+    let paramValue = true;
+    if (cursor.input[cursor.pos] === "=") {
+      cursor.pos++;
+      paramValue = parseBareItem(cursor);
+      if (paramValue === false) {
+        return null;
+      }
+    }
+    params.set(key[0], paramValue);
+  }
+  match(cursor, SPACES);
+  return cursor.pos === cursor.input.length ? { value: item, params } : null;
+}
+function isOtpOrigin(origin) {
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.origin !== origin || !/^([a-z0-9_-]+\.)*[a-z0-9_-]+$|^\[[0-9a-f:.]+\]$/.test(url.hostname)) {
+    return false;
+  }
+  const isLoopback = /^(localhost|.+\.localhost|127(\.\d+){3}|\[::1\])$/.test(url.hostname);
+  return url.protocol === "https:" || url.protocol === "http:" && isLoopback;
+}
+function getOtp(headers) {
+  let otpHeader;
+  for (const header of headers) {
+    if (header.key === "otp-token") {
+      if (otpHeader) {
+        return void 0;
+      }
+      otpHeader = header;
+    }
+  }
+  if (!otpHeader || otpHeader.value.length > MAX_FIELD_LENGTH) {
+    return void 0;
+  }
+  const parsed = parseStringItem(otpHeader.value);
+  const origin = parsed?.params.get("origin");
+  if (!parsed?.value || typeof origin !== "string" || !isOtpOrigin(origin)) {
+    return void 0;
+  }
+  return { code: parsed.value, origin };
+}
+
+// node_modules/postal-mime/dist/esm/postal-mime.js
+function isReadableStream(value) {
+  return !!value && typeof value.getReader === "function";
+}
+function isBlob(value) {
+  return value instanceof Blob || Object.prototype.toString.call(value) === "[object Blob]";
+}
+function isArrayBuffer(value) {
+  const tag = Object.prototype.toString.call(value);
+  return tag === "[object ArrayBuffer]" || tag === "[object SharedArrayBuffer]";
+}
+var ATTACHMENT_ENCODINGS = /* @__PURE__ */ new Set(["arraybuffer", "base64", "utf8"]);
+function parseAttachmentEncoding(value) {
+  const encoding = String(value || "").replace(/[-_\s]/g, "").toLowerCase() || "arraybuffer";
+  if (!ATTACHMENT_ENCODINGS.has(encoding)) {
+    throw createError("EINVALIDOPTION", `Unknown attachment encoding ${encoding}`);
+  }
+  return encoding;
+}
+function renderEntry(textEntry, textType, convert) {
+  if (textEntry.type === "subMessage") {
+    return textType === "html" ? formatHtmlHeader(textEntry.value) : formatTextHeader(textEntry.value);
+  }
+  if (!convert) {
+    return textEntry.value;
+  }
+  return textType === "html" ? textToHtml(textEntry.value) : htmlToText(textEntry.value);
+}
+var LINE_FEED = new Uint8Array([10]);
+var MAX_NESTING_DEPTH = 256;
+var MAX_HEADERS_SIZE = 2 * 1024 * 1024;
+var MAX_PART_COUNT = 1e4;
+var MAX_RFC822_NESTING_DEPTH = 10;
+var MAX_FORWARDED_ADDRESSES = 1e4;
+function countAddresses(addresses) {
+  if (!addresses) {
+    return 0;
+  }
+  let count = 0;
+  for (const address of Array.isArray(addresses) ? addresses : [addresses]) {
+    count += 1 + (address.group ? address.group.length : 0);
+  }
+  return count;
+}
+function parseLimitOption(value, defaultValue, name, min = 0) {
+  if (value === void 0 || value === null) {
+    return defaultValue;
+  }
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min) {
+    throw createError("EINVALIDOPTION", `${name} must be a ${min ? "positive" : "non-negative"} integer`);
+  }
+  return value;
+}
+function parseLimits(options) {
+  return {
+    maxNestingDepth: parseLimitOption(options.maxNestingDepth, MAX_NESTING_DEPTH, "maxNestingDepth"),
+    maxHeadersSize: parseLimitOption(options.maxHeadersSize, MAX_HEADERS_SIZE, "maxHeadersSize"),
+    // The root part is always counted, so a limit of zero can parse nothing, not even
+    // an empty message, and it threw EMAXPARTCOUNT from the constructor, where only
+    // EINVALIDOPTION is thrown
+    maxPartCount: parseLimitOption(options.maxPartCount, MAX_PART_COUNT, "maxPartCount", 1),
+    // A limit of 0 disables inline parsing entirely, so every message/rfc822 part
+    // becomes an attachment.
+    maxRfc822NestingDepth: parseLimitOption(options.maxRfc822NestingDepth, MAX_RFC822_NESTING_DEPTH, "maxRfc822NestingDepth"),
+    maxForwardedAddresses: parseLimitOption(options.maxForwardedAddresses, MAX_FORWARDED_ADDRESSES, "maxForwardedAddresses")
+  };
+}
+var PostalMime = class _PostalMime {
+  /**
+   * Parses a raw email message
+   *
+   * @param buf Raw email message
+   * @param options Parser options
+   * @returns The parsed email
+   */
+  // async so that an invalid option rejects the returned promise instead of throwing
+  // synchronously, which would escape a `.catch()` chain
+  static async parse(buf, options) {
+    const parser = new _PostalMime(options);
+    return parser.parse(buf);
+  }
+  constructor(options, parent) {
+    this.options = options || {};
+    this.rfc822NestingDepth = parent ? parent.rfc822NestingDepth + 1 : 0;
+    this.limits = parent ? parent.limits : parseLimits(this.options);
+    this.counters = parent ? parent.counters : { headerSize: 0, partCount: 0, forwardedAddresses: 0 };
+    this.root = this.currentNode = new MimeNode({ postalMime: this });
+    this.boundaries = new BoundaryStack();
+    this.textContent = {};
+    this.textMap = /* @__PURE__ */ new Map();
+    this.textTypes = /* @__PURE__ */ new Set();
+    this.attachments = [];
+    this.forceRfc822Attachments = false;
+    this.attachmentEncoding = parseAttachmentEncoding(this.options.attachmentEncoding);
+    this.started = false;
+  }
+  /** @internal */
+  async finalize() {
+    await this.root.finalize();
+  }
+  /** @internal */
+  async processLine(line, lineBreak, isFinal) {
+    const match2 = this.boundaries.match(line);
+    if (match2) {
+      if (match2.isTerminator) {
+        await match2.node.finalize(true);
+        this.currentNode = match2.node.parentNode || this.root;
+      } else {
+        await match2.node.finalizeChildNodes(true);
+        this.currentNode = new MimeNode({
+          postalMime: this,
+          parentNode: match2.node,
+          parentMultipartType: match2.node.contentType.multipart
+        });
+      }
+      if (isFinal) {
+        return this.finalize();
+      }
+      return;
+    }
+    if (this.currentNode.feed(line, lineBreak)) {
+      return this.processLine(line, lineBreak, isFinal);
+    }
+    if (isFinal) {
+      return this.finalize();
+    }
+  }
+  // Reads the next line without its line break. The break itself, the exact bytes between
+  // the line and the next one, is returned alongside, because the body decoders write it
+  // back out: a part has to keep the line endings it was sent with, see PassThroughDecoder.
+  /** @internal */
+  readLine() {
+    let startPos = this.readPos;
+    let endPos = this.readPos;
+    while (this.readPos < this.av.length) {
+      const c = this.av[this.readPos++];
+      if (c !== 13 && c !== 10) {
+        endPos = this.readPos;
+      }
+      if (c === 10) {
+        return {
+          bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
+          lineBreak: this.av.subarray(endPos, this.readPos),
+          done: this.readPos >= this.av.length
+        };
+      }
+    }
+    return {
+      bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
+      lineBreak: LINE_FEED,
+      done: this.readPos >= this.av.length
+    };
+  }
+  // Records a text part or a nested message under the node that selects it
+  /** @internal */
+  addTextEntry(selector, textType, item) {
+    let textEntry = this.textMap.get(selector);
+    if (!textEntry) {
+      textEntry = {};
+      this.textMap.set(selector, textEntry);
+    }
+    const entries = textEntry[textType] || [];
+    textEntry[textType] = entries;
+    entries.push(item);
+    this.textTypes.add(textType);
+  }
+  // Sorts every leaf of the tree into text content, nested messages and attachments.
+  // `alternative` is the closest enclosing multipart/alternative, if any: its text parts
+  // are collected under the alternative itself, so that the body is assembled from one
+  // representation of it rather than from every one. `related` tells whether the part
+  // sits inside a multipart/related, where a Content-ID makes it an inline resource
+  /** @internal */
+  async collectNode(node, alternative, related) {
+    if (!node.contentType.multipart) {
+      const inlineRfc822 = this.isInlineMessageRfc822(node);
+      const rfc822DepthExceeded = inlineRfc822 && this.rfc822NestingDepth >= this.limits.maxRfc822NestingDepth;
+      if (inlineRfc822 && !rfc822DepthExceeded) {
+        await this.collectSubMessage(node);
+      } else if (this.isInlineTextNode(node)) {
+        const textType = node.contentType.parsed.value === "text/html" ? "html" : "plain";
+        this.addTextEntry(alternative || node, textType, { type: "text", value: node.getTextContent() });
+      } else if (node.content) {
+        this.collectAttachment(node, node.content, related, rfc822DepthExceeded);
+      }
+    } else if (node.contentType.multipart === "alternative") {
+      alternative = node;
+    } else if (node.contentType.multipart === "related") {
+      related = true;
+    }
+    for (let childNode of node.childNodes) {
+      await this.collectNode(childNode, alternative, related);
+    }
+  }
+  // Parses an inline message/rfc822 part with a nested parser and takes over its text
+  // parts and attachments
+  /** @internal */
+  async collectSubMessage(node) {
+    const subParser = new _PostalMime({
+      // Options that decide how a part is classified stay with the parser that
+      // was configured, the limits and their counters come from this parser.
+      // Attachments are encoded by the parent parser, so raw buffers are kept here.
+      attachmentEncoding: "arraybuffer"
+    }, this);
+    const subMessage = await subParser.parse(node.content || new ArrayBuffer(0));
+    this.counters.forwardedAddresses += countAddresses(subMessage.from) + countAddresses(subMessage.to) + countAddresses(subMessage.cc) + countAddresses(subMessage.bcc);
+    if (this.counters.forwardedAddresses > this.limits.maxForwardedAddresses) {
+      throw createError("EMAXFORWARDEDADDRESSES", `Maximum forwarded address count of ${this.limits.maxForwardedAddresses} addresses exceeded`);
+    }
+    const hasPlain = subParser.textTypes.has("plain");
+    const hasHtml = subParser.textTypes.has("html");
+    if (hasPlain || !hasHtml) {
+      this.addTextEntry(node, "plain", { type: "subMessage", value: subMessage });
+    }
+    if (hasHtml) {
+      this.addTextEntry(node, "html", { type: "subMessage", value: subMessage });
+    }
+    subParser.textMap.forEach((subTextEntry, subTextNode) => {
+      this.textMap.set(subTextNode, subTextEntry);
+    });
+    for (let attachment of subMessage.attachments) {
+      this.attachments.push(attachment);
+    }
+  }
+  /** @internal */
+  collectAttachment(node, content, related, rfc822DepthExceeded) {
+    const filename = node.contentDisposition.parsed.params.filename || node.contentType.parsed.params.name || null;
+    const attachment = {
+      // An RFC 2231 filename is percent decoded without folding, since the same decoder
+      // produces the boundary, so the fold happens here, see foldLineBreaks
+      filename: filename ? decodeWords(foldLineBreaks(filename)) : null,
+      mimeType: node.contentType.parsed.value,
+      disposition: node.contentDisposition.parsed.value || null
+    };
+    if (related && node.contentId && !rfc822DepthExceeded) {
+      attachment.related = true;
+    }
+    if (rfc822DepthExceeded) {
+      attachment.rfc822DepthExceeded = true;
+    }
+    if (node.contentDescription) {
+      attachment.description = decodeWords(node.contentDescription);
+    }
+    if (node.contentId) {
+      attachment.contentId = node.contentId;
+    }
+    switch (node.contentType.parsed.value) {
+      // Special handling for calendar events
+      case "text/calendar":
+      case "application/ics": {
+        if (node.contentType.parsed.params.method) {
+          attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
+        }
+        const decodedText = node.getTextContent();
+        let end = decodedText.length;
+        while (end > 0 && decodedText.charCodeAt(end - 1) === 10) {
+          end--;
+        }
+        attachment.content = textEncoder.encode(decodedText.slice(0, end) + "\n");
+        break;
+      }
+      // Regular attachments
+      default:
+        attachment.content = content;
+    }
+    this.attachments.push(attachment);
+  }
+  // Joins the collected text parts into the plain and html bodies
+  /** @internal */
+  renderTextContent() {
+    const textContent = {};
+    this.textMap.forEach((mapEntry) => {
+      this.textTypes.forEach((textType) => {
+        const output = textContent[textType] || [];
+        textContent[textType] = output;
+        const ownEntries = mapEntry[textType];
+        const entries = ownEntries || mapEntry[textType === "html" ? "plain" : "html"] || [];
+        for (const textEntry of entries) {
+          output.push(renderEntry(textEntry, textType, !ownEntries));
+        }
+      });
+    });
+    Object.keys(textContent).forEach((textType) => {
+      this.textContent[textType] = textContent[textType].join("\n");
+    });
+  }
+  /** @internal */
+  isInlineTextNode(node) {
+    if (node.contentDisposition.parsed.value === "attachment") {
+      return false;
+    }
+    switch (node.contentType.parsed.value) {
+      case "text/html":
+      case "text/plain":
+        return true;
+      case "text/calendar":
+      case "text/csv":
+      default:
+        return false;
+    }
+  }
+  /** @internal */
+  isInlineMessageRfc822(node) {
+    if (this.forceRfc822Attachments || node.contentType.parsed.value !== "message/rfc822") {
+      return false;
+    }
+    const encoding = node.contentTransferEncoding.encoding;
+    if (encoding === "base64" || encoding === "quoted-printable") {
+      return false;
+    }
+    let disposition = node.contentDisposition.parsed.value || (this.options.rfc822Attachments ? "attachment" : "inline");
+    return disposition === "inline";
+  }
+  // A delivery status or feedback report carries the offending message as a part. It is
+  // evidence rather than content, so it is not inlined into the body of the report
+  /** @internal */
+  hasReportParts() {
+    let found = false;
+    let walk = (node) => {
+      if (!node.contentType.multipart) {
+        if (["message/delivery-status", "message/feedback-report"].includes(node.contentType.parsed.value)) {
+          found = true;
+        }
+      }
+      for (let childNode of node.childNodes) {
+        walk(childNode);
+      }
+    };
+    walk(this.root);
+    return found;
+  }
+  /** @internal */
+  async resolveStream(stream) {
+    let chunkLen = 0;
+    let chunks = [];
+    const reader = stream.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!ArrayBuffer.isView(value)) {
+        const error = createError("EINVALIDINPUT", "Stream chunks must be Uint8Array values");
+        reader.cancel(error).catch(() => {
+        });
+        throw error;
+      }
+      chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+      chunkLen += value.byteLength;
+    }
+    const result = new Uint8Array(chunkLen);
+    let chunkPointer = 0;
+    for (let chunk of chunks) {
+      result.set(chunk, chunkPointer);
+      chunkPointer += chunk.length;
+    }
+    return result;
+  }
+  /** @internal */
+  async resolveInput(buf) {
+    let input = buf;
+    if (isReadableStream(input)) {
+      input = await this.resolveStream(input);
+    }
+    input = input || new ArrayBuffer(0);
+    if (typeof input === "string") {
+      input = textEncoder.encode(input);
+    }
+    if (isBlob(input)) {
+      input = await blobToArrayBuffer(input);
+    }
+    if (ArrayBuffer.isView(input)) {
+      return input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength);
+    }
+    if (!isArrayBuffer(input)) {
+      throw createError("EINVALIDINPUT", "Unsupported email input type");
+    }
+    return input;
+  }
+  // Properties are added in the order the output has always had them, so the required
+  // ones are filled in below rather than in the literal
+  /** @internal */
+  buildMessage() {
+    const headers = this.root.headers;
+    const message = {
+      headers: headers.map((entry) => ({
+        key: entry.key,
+        originalKey: entry.originalKey,
+        value: entry.value
+      }))
+    };
+    for (const key of ["from", "sender"]) {
+      const addressHeader = headers.find((line) => line.key === key);
+      if (addressHeader && addressHeader.value) {
+        const addresses = address_parser_default(addressHeader.value);
+        if (addresses && addresses.length) {
+          message[key] = addresses[0];
+        }
+      }
+    }
+    for (const [key, camelKey] of [
+      ["delivered-to", "deliveredTo"],
+      ["return-path", "returnPath"]
+    ]) {
+      const addressHeader = headers.find((line) => line.key === key);
+      if (addressHeader && addressHeader.value) {
+        const addresses = address_parser_default(addressHeader.value);
+        if (addresses && addresses.length && addresses[0].address) {
+          message[camelKey] = addresses[0].address;
+        }
+      }
+    }
+    for (const [key, camelKey] of [
+      ["to", "to"],
+      ["cc", "cc"],
+      ["bcc", "bcc"],
+      ["reply-to", "replyTo"]
+    ]) {
+      const addresses = [];
+      for (const entry of headers) {
+        if (entry.key === key && entry.value) {
+          for (const address of address_parser_default(entry.value)) {
+            addresses.push(address);
+          }
+        }
+      }
+      if (addresses.length) {
+        message[camelKey] = addresses;
+      }
+    }
+    for (const [key, camelKey] of [
+      ["subject", "subject"],
+      ["message-id", "messageId"],
+      ["in-reply-to", "inReplyTo"],
+      ["references", "references"]
+    ]) {
+      const header = headers.find((line) => line.key === key);
+      if (header && header.value) {
+        message[camelKey] = decodeWords(header.value);
+      }
+    }
+    let dateHeader = headers.find((line) => line.key === "date");
+    if (dateHeader) {
+      let date = new Date(dateHeader.value);
+      message.date = date.toString() === "Invalid Date" ? dateHeader.value : date.toISOString();
+    }
+    const otp = getOtp(headers);
+    if (otp) {
+      message.otp = otp;
+    }
+    if (this.textContent.html) {
+      message.html = this.textContent.html;
+    }
+    if (this.textContent.plain) {
+      message.text = this.textContent.plain;
+    }
+    message.attachments = this.attachments;
+    message.headerLines = this.root.rawHeaderLines.slice();
+    return message;
+  }
+  // Every attachment holds binary content at this point, since nested parsers are
+  // created with the arraybuffer encoding. The string check narrows the public content
+  // type rather than handling a reachable case
+  /** @internal */
+  encodeAttachments() {
+    switch (this.attachmentEncoding) {
+      case "arraybuffer":
+        break;
+      case "base64":
+        for (let attachment of this.attachments) {
+          if (attachment.content && typeof attachment.content !== "string") {
+            attachment.content = base64ArrayBuffer(attachment.content);
+            attachment.encoding = "base64";
+          }
+        }
+        break;
+      case "utf8": {
+        let attachmentDecoder = new TextDecoder("utf8");
+        for (let attachment of this.attachments) {
+          if (attachment.content && typeof attachment.content !== "string") {
+            attachment.content = attachmentDecoder.decode(attachment.content);
+            attachment.encoding = "utf8";
+          }
+        }
+        break;
+      }
+    }
+  }
+  /**
+   * Parses a raw email message. A parser instance can be used once
+   *
+   * @param buf Raw email message
+   * @returns The parsed email
+   */
+  async parse(buf) {
+    if (this.started) {
+      throw createError("EPARSERREUSED", "Can not reuse parser, create a new PostalMime object");
+    }
+    this.started = true;
+    this.buf = await this.resolveInput(buf);
+    this.av = new Uint8Array(this.buf);
+    this.readPos = 0;
+    while (this.readPos < this.av.length) {
+      const line = this.readLine();
+      await this.processLine(line.bytes, line.lineBreak, line.done);
+    }
+    this.forceRfc822Attachments = Boolean(this.options.forceRfc822Attachments) || this.hasReportParts();
+    await this.collectNode(this.root, false, false);
+    if (this.rfc822NestingDepth === 0) {
+      this.renderTextContent();
+    }
+    const message = this.buildMessage();
+    this.encodeAttachments();
+    return message;
+  }
+};
+
+return PostalMime;
+})();
