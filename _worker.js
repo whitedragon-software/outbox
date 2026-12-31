@@ -497,7 +497,7 @@ async function ensureSchema(env) {
       "created_at TEXT NOT NULL DEFAULT (datetime('now'))" +
       ")"
   ).run();
-  // Custom-interval columns for databases created before 0.12.1; the
+  // Custom-interval columns for databases created before 0.13.1; the
   // "duplicate column" errors are expected once they exist.
   try {
     await env.DB.prepare("ALTER TABLE automations ADD COLUMN interval_minutes INTEGER").run();
