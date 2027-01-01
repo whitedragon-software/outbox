@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.15.2
+
+### Changed
+- **ProtonMail-style interface.** The shell was re-skinned end to end: a
+  dark charcoal sidebar in both the light and dark themes (light text,
+  purple-tinted active item, the unread badge in Proton purple), a purple
+  accent (#6d4aff light / #9d85ff dark) across every button, link, focus
+  ring, tab, meter and chart, a purple-gradient brand mark, a cooler page
+  background with softer card shadows, slightly larger headings, and
+  HTML-mail frames that stay white in dark mode so received email renders
+  the way its author intended. All functionality, ids and classes are
+  unchanged — this is a reskin, verified by the full 165-check suite
+  passing untouched.
+
 ## 0.15.1
 
 ### Added
