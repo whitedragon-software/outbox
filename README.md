@@ -4,7 +4,8 @@ A single-file Cloudflare Worker that sends email through Resend from your own
 domains: a compose form (To, CC and BCC) with live HTML preview and file
 attachments of any type, a complete send history in Neon Postgres with
 rendered previews, receiving — incoming mail for your domains lands in an
-inbox and replies stay in the same thread —
+inbox and replies stay in the same thread — all in a ProtonMail-style
+interface with a dark sidebar, purple accents and the Inter typeface.
 and downloadable attachments, whole-archive search, one-click CSV export and
 import, an Automation tab — mailing lists plus scheduled sends ("every
 Wednesday at 09:00, my timezone", or "every 6 hours" on a custom
