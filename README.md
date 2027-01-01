@@ -168,7 +168,10 @@ browsers where cookies get wiped.
 | `GET /inbox` | The Inbox page; `?thread=<id>` opens one conversation. |
 | `GET /inbox/unread` | `{unread: n}` for the sidebar badge. |
 | `POST /inbox/reply` | Reply within a thread: `{"thread":id,"name":"Your name","body":"…"}` — threading headers set, signature appended. |
-| `POST /inbox/remove` | Delete a whole thread: `{"thread":id}`. |
+| `POST /inbox/remove` | Move a whole thread to the trash: `{"thread":id}`. |
+| `POST /inbox/restore` | Restore a trashed thread: `{"thread":id}`. |
+| `POST /inbox/purge` | Delete a trashed thread forever: `{"thread":id}`. |
+| `GET /inbox/export` | CSV of every received message and reply, trashed ones included (a folder column marks where each lives). |
 | `POST /settings/signature` | Save the signature template (`""` restores the default). |
 | `email()` handler | Not an HTTP route — Cloudflare Email Routing invokes it for every inbound message. |
 | `POST /domains/add` | Add a sending domain: `{"domain":"example.com"}`. |
@@ -399,7 +402,10 @@ records), then in **Routing rules** set the **catch-all** rule to
 *Send to Worker* and pick the outbox Worker. From then on, every message
 addressed to **any address at that domain** — `support@`, `hi@`,
 `yourname@`, whatever — is delivered to the Worker, parsed, and stored in
-the inbox. Mail addressed to domains that are not in your Domains list is
+the inbox in two database round trips. (The seconds of delay you may
+notice between the sender pressing "send" and the message appearing are
+Cloudflare Email Routing's own delivery pipeline — that part is outside
+any Worker's control.) Mail addressed to domains that are not in your Domains list is
 bounced. If the Worker is down when mail arrives, Email Routing queues and
 retries it, so nothing is silently lost.
 
@@ -410,24 +416,28 @@ last moved. Opening a thread marks it read and shows the whole
 conversation in order: plain text as text, HTML mail in a sandboxed
 frame. Delete removes the whole conversation.
 
-**Replying stays in the thread — twice over.** The reply form answers as
-the mailbox that received the mail (the From is fixed: you reply as
-`support@your-domain` when that is what they wrote to), with a name field
-that is remembered for next time. The reply carries real threading
-headers — `In-Reply-To` points at the newest message of the conversation
-and `References` carries the full chain — so the other side's mail client
-threads it, and when they answer, their answer joins the same thread here
-too. The inbox view shows the whole exchange in one place, our replies
-marked apart from their messages.
+**Replying stays in the thread — twice over.** Every message in a
+conversation carries a Reply button: answer the newest message, or jump
+back and answer an older one — theirs or even one of your own replies —
+and the threading headers point at exactly that message, with the
+References chain cut there. The reply goes out as the mailbox that
+received the mail (you reply as `support@your-domain` when that is what
+they wrote to), with a name field that is remembered for next time, so
+the other side's mail client threads it — and when they answer, their
+answer joins the same thread here too.
+
+**Trash.** "Move to trash" keeps a conversation but takes it out of the
+inbox and the unread count; the Trash tab lists it (Restore to inbox /
+Delete forever), and deleted threads stay reply-proof until restored.
 
 **Signatures.** Every outgoing message gets a signature appended
-automatically. The default is two lines — your name and address, then
-"Sent from outbox" linking to the project's GitHub page — rendered as a
-real hyperlink in HTML mail. The compose page has a Signature editor
-below the attachment picker: change the template, use `{name}` and
-`{email}` placeholders (filled from the From fields at send time) and
-`[text](url)` for links. An empty template restores the default. Replies
-use the same signature; scheduled automation sends deliberately do not.
+automatically — and it has two parts: *your* signature (the compose page
+has a Signature editor below the attachment picker; `{name}` / `{email}`
+placeholders fill from the From fields, `[text](url)` becomes a link,
+empty restores the default `{name} ({email})`) plus the automatic
+"Sent from outbox" line that always rides underneath and can never double
+up. Replies use the same signature; scheduled automation sends
+deliberately do not.
 
 ## How it works
 
@@ -740,7 +750,14 @@ no script block: its auto-submit is one inline `onchange` attribute.
     Answer from your personal mail client — the follow-up joins the same
     thread (the threading headers do the grouping). Delete the thread when
     done testing.
-26. Set one more schedule as **Custom interval** — say every 2 hours. The
+26. Move a thread to the trash — it leaves the inbox and the unread count;
+    the Trash tab lists it, Restore brings it back, Delete forever purges
+    it after a confirm. Export CSV on the inbox page downloads every
+    received message and reply (trashed included) with a folder column.
+27. Use the Reply button on an older message in a conversation — the
+    threading headers point at that exact message. Reply to one of your
+    own replies — it answers that reply's recipient.
+28. Set one more schedule as **Custom interval** — say every 2 hours. The
     form swaps the weekday/time/timezone fields for a length + unit pair;
     the row reads "Every 2 hours (custom interval)" with a next-run line
     exactly one interval after you saved, and nothing fires immediately.
