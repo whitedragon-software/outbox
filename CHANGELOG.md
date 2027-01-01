@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.15.1
+
+### Added
+- **Trash.** "Move to trash" replaces plain deletion: deleted threads land
+  in a Trash tab on the inbox (with a live count), disappear from the
+  inbox list and stop counting toward the unread badge, can be viewed but
+  not replied to, and offer **Restore to inbox** and **Delete forever**
+  (a real, confirmed purge). A database migration adds the flag to
+  0.15.0-era inboxes.
+- **Reply to any message in a thread.** Every message in a conversation —
+  theirs *or* ours — carries a Reply button. Replying to an older message
+  points the threading headers at exactly that message and cuts the
+  References chain there; replying to one of our own replies answers its
+  recipient. The reply form shows who is being answered ("the latest
+  message" by default).
+- **CSV export of the inbox.** `/inbox/export` (and an Export CSV button
+  on the page) writes every received message and reply — trashed ones
+  included, with a folder column saying where each lives now — alongside
+  the existing sent-history export.
+- **Better fonts.** The whole UI now sets Inter (loaded from Google Fonts
+  with a graceful system-stack fallback when offline), with tuned
+  antialiasing and legibility settings.
+
+### Changed
+- **Receiving is faster.** The email handler used to make five database
+  round trips per message (schema, domain check, thread lookup, insert,
+  thread-root back-fill); it now makes **two** — the domain check and the
+  thread lookup ride in one batched call, and thread roots are resolved
+  with `COALESCE(thread_root, id)` so no follow-up update is needed.
+  Note that the seconds of delay between the sender hitting "send" and
+  the message appearing are mostly Cloudflare Email Routing's own
+  delivery pipeline, which is outside the Worker's control — the
+  Worker-side share is now as small as it gets.
+- **Signatures are split.** The compose editor now edits *your* signature
+  only; the "Sent from outbox" line is added automatically underneath
+  every outgoing message and can never double up — templates saved by
+  0.15.0 that carry the line are normalized on read. The default user
+  part is `{name} ({email})`.
+- The empty inbox (and empty trash) got a real styled state — centered,
+  padded, with the setup instructions readable instead of cramped against
+  the card edge.
+
+### Verified
+- The integration suite grew to **165 checks**: trash/restore/purge
+  flows, unread accounting, reply-to-specific-message threading (older
+  messages and our own replies), CSV export contents and columns, the
+  signature normalization, the single-batch inbound path, and everything
+  from 0.15.0.
+
 ## 0.15.0
 
 ### Added
