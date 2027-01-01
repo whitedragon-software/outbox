@@ -716,6 +716,7 @@ const PG_SCHEMA_STATEMENTS = [
     "references_hdr TEXT, " +
     "thread_root INTEGER, " +
     "read INTEGER NOT NULL DEFAULT 0, " +
+    "trashed INTEGER NOT NULL DEFAULT 0, " +
     "resend_id TEXT, " +
     "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
     ")",
@@ -770,6 +771,7 @@ const PG_COLUMN_MIGRATIONS = [
   pgAddColumn("attachments", "orig_filename", "TEXT"),
   pgAddColumn("automations", "interval_minutes", "INTEGER"),
   pgAddColumn("automations", "interval_anchor", "INTEGER"),
+  pgAddColumn("inbox", "trashed", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 async function ensureSchema(env) {
@@ -1803,7 +1805,7 @@ async function handleRequest(request, env, ctx) {
       try {
         await ensureSchema(env);
         const r = await env.DB.prepare(
-          "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND read = 0"
+          "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND read = 0 AND trashed = 0"
         ).first();
         return json({ unread: (r && Number(r.c)) || 0 });
       } catch {
@@ -1835,7 +1837,8 @@ async function handleRequest(request, env, ctx) {
       }
       const token = url.searchParams.get("token") || "";
       const threadParam = url.searchParams.get("thread") || "";
-      return renderInboxPage(env, token, showLogout, threadParam);
+      const box = url.searchParams.get("box") || "";
+      return renderInboxPage(env, token, showLogout, threadParam, box);
     }
 
     if (request.method === "POST" && url.pathname === "/inbox/reply") {
@@ -1871,14 +1874,38 @@ async function handleRequest(request, env, ctx) {
       const sender = String(inbound.from_address || "");
       if (!sender) return json({ success: false, error: "The thread has no sender to reply to." }, 400);
 
-      // Threading headers: point at the newest message in the thread and
-      // carry the whole chain, so every mail client groups it correctly.
+      // Threading headers: by default the reply answers the newest
+      // message of the thread; an explicit reply_to answers THAT message
+      // — whoever wrote it (their mail or our own reply) — and the chain
+      // is cut at exactly that point, so every mail client groups it
+      // correctly.
+      let target = null;
+      const replyToMid = String((body && body.reply_to) || "").trim();
+      if (replyToMid) {
+        target = await env.DB.prepare(
+          "SELECT * FROM inbox WHERE message_id = ? AND COALESCE(thread_root, id) = ? LIMIT 1"
+        ).bind(replyToMid, inbound.thread_root || inbound.id).first();
+        if (!target) {
+          return json({ success: false, error: "That message is no longer part of the thread." }, 404);
+        }
+      }
       const chain = await env.DB.prepare(
-        "SELECT message_id FROM inbox WHERE thread_root = ? AND message_id IS NOT NULL ORDER BY id ASC"
+        "SELECT id, message_id, direction, from_address, to_address FROM inbox " +
+        "WHERE COALESCE(thread_root, id) = ? AND message_id IS NOT NULL ORDER BY id ASC"
       ).bind(inbound.thread_root || inbound.id).all();
-      const refs = (chain.results || []).map(function (r) { return String(r.message_id); });
-      const lastMid = refs.length ? refs[refs.length - 1] : null;
+      const chainRows = (chain.results || []).filter(function (r) {
+        return !target || Number(r.id) <= Number(target.id);
+      });
+      const refs = chainRows.map(function (r) { return String(r.message_id); });
+      const lastMid = target && target.message_id
+        ? String(target.message_id)
+        : (refs.length ? refs[refs.length - 1] : null);
       const references = refs.join(" ");
+      // The reply goes to whoever the target message is about: the sender
+      // of an inbound message, or the recipient of one of our own replies.
+      const recipient = target
+        ? String(target.direction === "in" ? target.from_address : target.to_address)
+        : sender;
       const rnd = Array.from(crypto.getRandomValues(new Uint8Array(8)))
         .map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
       const messageId = "<outbox-" + Date.now() + "." + rnd + "@" + mailDomain + ">";
@@ -1893,7 +1920,7 @@ async function handleRequest(request, env, ctx) {
 
       const payload = {
         from: name ? name + " <" + mailbox + ">" : mailbox,
-        to: [sender],
+        to: [recipient],
         subject: replySubject,
         text: textBody,
         html: htmlBody,
@@ -1927,7 +1954,7 @@ async function handleRequest(request, env, ctx) {
         "INSERT INTO inbox (direction, from_address, from_name, to_address, subject, body, html_body, message_id, in_reply_to, references_hdr, thread_root, resend_id) " +
         "VALUES ('reply', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ).bind(
-        mailbox, name || null, sender, replySubject, textBody, htmlBody,
+        mailbox, name || null, recipient, replySubject, textBody, htmlBody,
         messageId, lastMid, references, inbound.thread_root || inbound.id,
         (data && data.id) || null
       ).run();
@@ -1955,11 +1982,110 @@ async function handleRequest(request, env, ctx) {
       const thread = parseInt(body && body.thread, 10);
       if (isNaN(thread)) return json({ success: false, error: "thread is required." }, 400);
       await ensureSchema(env);
-      const row = await env.DB.prepare("SELECT thread_root FROM inbox WHERE id = ?").bind(thread).first();
-      if (!row) return json({ success: true });
-      const root = row.thread_root || thread;
-      const del = await env.DB.prepare("DELETE FROM inbox WHERE thread_root = ?").bind(root).run();
-      return json({ success: true, removed: (del.meta && del.meta.changes) || 0 });
+      const row = await env.DB.prepare(
+        "SELECT COALESCE(thread_root, id) AS root FROM inbox WHERE id = ?"
+      ).bind(thread).first();
+      if (!row) return json({ success: true, trashed: 0 });
+      const up = await env.DB.prepare(
+        "UPDATE inbox SET trashed = 1 WHERE COALESCE(thread_root, id) = ?"
+      ).bind(row.root).run();
+      return json({ success: true, trashed: (up.meta && up.meta.changes) || 0 });
+    }
+
+    // Restore a trashed thread back into the inbox.
+    if (request.method === "POST" && url.pathname === "/inbox/restore") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const thread = parseInt(body && body.thread, 10);
+      if (isNaN(thread)) return json({ success: false, error: "thread is required." }, 400);
+      await ensureSchema(env);
+      const row = await env.DB.prepare(
+        "SELECT COALESCE(thread_root, id) AS root FROM inbox WHERE id = ?"
+      ).bind(thread).first();
+      if (!row) return json({ success: false, error: "That thread no longer exists." }, 404);
+      const up = await env.DB.prepare(
+        "UPDATE inbox SET trashed = 0 WHERE COALESCE(thread_root, id) = ?"
+      ).bind(row.root).run();
+      return json({ success: true, restored: (up.meta && up.meta.changes) || 0 });
+    }
+
+    // Delete forever: only from the trash, and only on purpose.
+    if (request.method === "POST" && url.pathname === "/inbox/purge") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const thread = parseInt(body && body.thread, 10);
+      if (isNaN(thread)) return json({ success: false, error: "thread is required." }, 400);
+      await ensureSchema(env);
+      const row = await env.DB.prepare(
+        "SELECT COALESCE(thread_root, id) AS root FROM inbox WHERE id = ?"
+      ).bind(thread).first();
+      if (!row) return json({ success: true, purged: 0 });
+      const del = await env.DB.prepare(
+        "DELETE FROM inbox WHERE COALESCE(thread_root, id) = ?"
+      ).bind(row.root).run();
+      return json({ success: true, purged: (del.meta && del.meta.changes) || 0 });
+    }
+
+    // CSV export of the inbox: every received message and reply, trashed
+    // ones included, with a folder column saying where each lives now.
+    if (request.method === "GET" && url.pathname === "/inbox/export") {
+      const denied = await requirePage(request, env, url);
+      if (denied) return denied;
+      if (!env.DB) {
+        return new Response(
+          "No database: set the NEON_KEY secret to your Neon connection string.",
+          { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8" } }
+        );
+      }
+      await ensureSchema(env);
+      let rows = [];
+      try {
+        const result = await env.DB.prepare(
+          "SELECT * FROM inbox ORDER BY id ASC"
+        ).all();
+        rows = result.results || [];
+      } catch (err) {
+        return new Response("Failed to read from the database: " + err.message, { status: 500 });
+      }
+      const header =
+        "id,folder,direction,thread,date,from_name,from,to,subject,body,message_id,in_reply_to";
+      const lines = rows.map(function (r) {
+        return [
+          r.id,
+          r.trashed ? "trash" : "inbox",
+          r.direction,
+          r.thread_root || r.id,
+          r.created_at,
+          r.from_name,
+          r.from_address,
+          r.to_address,
+          r.subject,
+          r.body,
+          r.message_id,
+          r.in_reply_to,
+        ].map(csvField).join(",");
+      });
+      const csv = "\uFEFF" + [header].concat(lines).join("\r\n") + "\r\n";
+      const filename = "outbox-inbox-" + new Date().toISOString().slice(0, 10) + ".csv";
+      return new Response(csv, {
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="' + filename + '"',
+          "Cache-Control": "no-store",
+        },
+      });
     }
 
     if (request.method === "POST" && url.pathname === "/settings/signature") {
@@ -2268,22 +2394,40 @@ async function handleSend(request, env) {
 // compose page and stored in the settings table; {name} and {email} are
 // filled from the sending identity, and [text](url) turns into a real
 // link in HTML mail (and "text (url)" in plain-text mail).
-const DEFAULT_SIGNATURE =
-  "{name} ({email})\nSent from [outbox](https://github.com/whitedragon-software/outbox)";
+const SIGNATURE_OUTBOX_LINK = "https://github.com/whitedragon-software/outbox";
+const DEFAULT_USER_SIGNATURE = "{name} ({email})";
+
+// The signature has two parts: the user's own template (customizable on
+// the compose page, stored in settings) and the automatic "Sent from
+// outbox" line that always rides underneath it. Templates saved by
+// 0.15.0 carry the outbox line inside them — it is stripped on read and
+// appended again below, so it can never double up.
+function normalizeUserSignature(tpl) {
+  let s = String(tpl || "").replace(/\r\n/g, "\n");
+  s = s.replace(
+    /(?:\n?\s*Sent from \[outbox\]\(https:\/\/github\.com\/whitedragon-software\/outbox\)\s*)+$/i,
+    ""
+  ).replace(
+    /(?:\n?\s*Sent from outbox \(https:\/\/github\.com\/whitedragon-software\/outbox\)\s*)+$/i,
+    ""
+  );
+  s = s.trim();
+  return s || DEFAULT_USER_SIGNATURE;
+}
 
 async function getSignatureTemplate(env) {
   try {
     const r = await env.DB.prepare(
       "SELECT value FROM settings WHERE key = 'signature_template'"
     ).first();
-    return (r && r.value) || DEFAULT_SIGNATURE;
+    return normalizeUserSignature(r && r.value);
   } catch {
-    return DEFAULT_SIGNATURE;
+    return DEFAULT_USER_SIGNATURE;
   }
 }
 
 function renderSignature(tpl, name, email, html) {
-  let s = String(tpl || DEFAULT_SIGNATURE)
+  let s = normalizeUserSignature(tpl)
     .split("{name}").join(String(name || "").trim())
     .split("{email}").join(String(email || "").trim());
   if (html) {
@@ -2292,11 +2436,13 @@ function renderSignature(tpl, name, email, html) {
         return '<a href="' + u.replace(/"/g, "%22") + '">' + t + "</a>";
       })
       .replace(/\r?\n/g, "<br>");
+    s += '<br>Sent from <a href="' + SIGNATURE_OUTBOX_LINK + '">outbox</a>';
     return (
       '<p style="margin:20px 0 0;padding-top:10px;border-top:1px solid #e2e2e2;' +
       'color:#666;font-size:0.9em">' + s + "</p>"
     );
   }
+  s += "\nSent from outbox (" + SIGNATURE_OUTBOX_LINK + ")";
   return s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, "$1 ($2)");
 }
 
@@ -2306,24 +2452,18 @@ function renderSignature(tpl, name, email, html) {
 // library and stored in the inbox table; replies stay in the same thread
 // via Message-ID / In-Reply-To / References, both for the mail clients
 // out there and for the inbox view here.
-async function findThreadRoot(env, inReplyTo, references) {
-  const byMid = async (mid) => {
-    if (!mid) return null;
+// Walks the References chain looking for a known thread. The direct
+// In-Reply-To lookup rides in the email handler's batch; this walk only
+// runs when that came up empty.
+async function findThreadRoot(env, references) {
+  const refs = String(references || "").split(/\s+/).filter(Boolean);
+  for (const ref of refs) {
     try {
       const r = await env.DB.prepare(
         "SELECT thread_root FROM inbox WHERE message_id = ? LIMIT 1"
-      ).bind(mid).first();
-      return r && r.thread_root ? Number(r.thread_root) : null;
-    } catch {
-      return null;
-    }
-  };
-  let root = await byMid(inReplyTo);
-  if (root) return root;
-  const refs = String(references || "").split(/\s+/).filter(Boolean);
-  for (const ref of refs) {
-    root = await byMid(ref);
-    if (root) return root;
+      ).bind(ref).first();
+      if (r && r.thread_root) return Number(r.thread_root);
+    } catch {}
   }
   return null;
 }
@@ -2339,15 +2479,6 @@ async function handleInboundEmail(message, env) {
   const to = String(message.to || "").toLowerCase().trim();
   const domain = to.split("@").pop() || "";
   await ensureSchema(env);
-  const known = await env.DB.prepare(
-    "SELECT 1 FROM domains WHERE domain = ?"
-  ).bind(domain).first();
-  if (!known) {
-    // Not one of our mailboxes — bounce instead of silently collecting.
-    try { message.setReject("Not an Outbox mailbox: " + to); } catch {}
-    return;
-  }
-
   const from = parsed.from && parsed.from.address
     ? String(parsed.from.address).toLowerCase().trim()
     : String(message.from || "").toLowerCase().trim();
@@ -2359,18 +2490,35 @@ async function handleInboundEmail(message, env) {
   const irt = parsed.inReplyTo ? String(parsed.inReplyTo) : null;
   const refs = parsed.references ? String(parsed.references) : null;
 
-  // A reply to one of our replies (or to anything already in a thread)
-  // keeps the existing thread; otherwise this message starts one.
-  const root = await findThreadRoot(env, irt, refs);
-  const ins = await env.DB.prepare(
-    "INSERT INTO inbox (direction, from_address, from_name, to_address, subject, body, html_body, message_id, in_reply_to, references_hdr, thread_root) " +
-    "VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"
-  ).bind(from, fromName, to, subject, text, html, mid, irt, refs, root).run();
-  const id = ins.meta.last_row_id;
-  if (id && !root) {
-    await env.DB.prepare("UPDATE inbox SET thread_root = ? WHERE id = ?")
-      .bind(id, id).run();
+  // Latency matters here — this runs while the sender's mail client is
+  // waiting on the SMTP hand-off — so the checks ride in ONE batched
+  // round trip: the domain check and the thread lookup together. A thread
+  // root of NULL means "this message starts its own thread"; every
+  // reader coalesces with COALESCE(thread_root, id), so no follow-up
+  // UPDATE is needed. Two round trips total per message.
+  const checks = await env.DB.batch([
+    env.DB.prepare("SELECT 1 AS ok FROM domains WHERE domain = ?").bind(domain),
+    env.DB.prepare("SELECT COALESCE(thread_root, id) AS root FROM inbox WHERE message_id = ? LIMIT 1").bind(irt || null),
+  ]);
+  const known = checks[0].results.length ? checks[0].results[0] : null;
+  if (!known) {
+    // Not one of our mailboxes — bounce instead of silently collecting.
+    try { message.setReject("Not an Outbox mailbox: " + to); } catch {}
+    return;
   }
+  let root = checks[1].results.length && checks[1].results[0].root
+    ? Number(checks[1].results[0].root) : null;
+  // Longer References chains (a reply to a reply to a reply…) still walk
+  // the chain — rare, and it costs a round trip only when the direct
+  // In-Reply-To lookup came up empty.
+  if (!root && refs) {
+    root = await findThreadRoot(env, null, refs);
+  }
+
+  await env.DB.prepare(
+    "INSERT INTO inbox (direction, from_address, from_name, to_address, subject, body, html_body, message_id, in_reply_to, references_hdr, thread_root) " +
+    "VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).bind(from, fromName, to, subject, text, html, mid, irt, refs, root).run();
 }
 
 // Links the attachment files to the archived attempt. Returns false
@@ -3818,7 +3966,11 @@ const SHARED_CSS = `
     margin: 0;
     background: var(--bg);
     color: var(--fg);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-feature-settings: "cv05", "cv11";
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
     font-size: 14px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
@@ -4084,15 +4236,24 @@ const INBOX_CSS = `
   .reply-card textarea { min-height: 120px; resize: vertical; margin-bottom: 10px; }
   .reply-foot { display: flex; gap: 10px; align-items: center; margin-top: 4px; }
   .inbox-unread-note { margin: -6px 0 10px; }
+  .inbox-empty { padding: 34px 24px; text-align: center; }
+  .inbox-empty .muted { max-width: 460px; margin: 0 auto; line-height: 1.6; }
+  .inbox-tabs { display: flex; gap: 8px; margin: 4px 0 12px; }
+  .inbox-tab { padding: 6px 16px; border-radius: 999px; border: 1px solid var(--border); text-decoration: none; color: var(--muted); font-size: 13px; font-weight: 600; }
+  .inbox-tab.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  .inbox-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+  .inbox-sub { margin-top: 0; }
+  .msg-foot { margin-top: 10px; display: flex; justify-content: flex-end; }
 `;
 
 // The Inbox page (0.15.0): the thread list, or one conversation with its
 // reply form when ?thread= is given. Replies POST to /inbox/reply and
 // reuse the normal sending path (Resend) with the threading headers set,
 // so mail clients and this inbox agree on what belongs together.
-async function renderInboxPage(env, token, showLogout, threadParam) {
+async function renderInboxPage(env, token, showLogout, threadParam, box) {
   await ensureSchema(env);
   const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
+  const view = box === "trash" ? "trash" : "inbox";
   const threadId = parseInt(threadParam, 10);
   const extraCss = INBOX_CSS;
   let content = "";
@@ -4110,12 +4271,21 @@ async function renderInboxPage(env, token, showLogout, threadParam) {
       '<span class="muted">' + (m.direction === "reply"
         ? "replied to " + escapeHtml(m.to_address)
         : "wrote to " + escapeHtml(m.to_address)) +
-      "</span><span class=\"msg-when\">" + fmtTime(m.created_at) + "</span></div>";
+      '</span><span class="msg-when">' + fmtTime(m.created_at) + "</span></div>";
     const body = m.html_body
       ? '<iframe class="msg-frame" sandbox="" srcdoc="' + escapeHtml(m.html_body) + '"></iframe>'
       : '<div class="msg-body">' + escapeHtml(m.body || "") + "</div>";
+    // Reply to ANY message in the thread: the button targets this exact
+    // message — its sender if inbound, its recipient if it is our own
+    // reply — and the threading headers cut the chain right there.
+    const who = escapeHtml(m.direction === "in"
+      ? (m.from_name || m.from_address)
+      : (m.to_address || ""));
+    const btn = m.trashed ? "" :
+      '<button type="button" class="btn ghost small msg-reply-btn" data-mid="' +
+      escapeHtml(m.message_id || "") + '" data-who="' + who + '">Reply</button>';
     return '<div class="msg ' + (m.direction === "reply" ? "msg-reply" : "msg-in") + '">' +
-      head + body + "</div>";
+      head + body + '<div class="msg-foot">' + btn + "</div></div>";
   };
 
   if (threadId && !isNaN(threadId)) {
@@ -4129,12 +4299,13 @@ async function renderInboxPage(env, token, showLogout, threadParam) {
         '<div class="card"><div class="warn">That thread no longer exists.</div>' +
         '<p class="muted"><a href="/inbox' + tokenParam + '">Back to the inbox</a></p></div>';
     } else {
+      const rootId = inbound.thread_root || inbound.id;
       await env.DB.prepare(
-        "UPDATE inbox SET read = 1 WHERE thread_root = ? AND direction = 'in'"
-      ).bind(inbound.thread_root || inbound.id).run();
+        "UPDATE inbox SET read = 1 WHERE COALESCE(thread_root, id) = ? AND direction = 'in'"
+      ).bind(rootId).run();
       const msgs = await env.DB.prepare(
-        "SELECT * FROM inbox WHERE thread_root = ? ORDER BY id ASC"
-      ).bind(inbound.thread_root || inbound.id).all();
+        "SELECT * FROM inbox WHERE COALESCE(thread_root, id) = ? ORDER BY id ASC"
+      ).bind(rootId).all();
       const rn = await env.DB.prepare(
         "SELECT value FROM settings WHERE key = 'reply_name'"
       ).first();
@@ -4148,22 +4319,28 @@ async function renderInboxPage(env, token, showLogout, threadParam) {
       content =
         '<div class="page-head"><h1>' + escapeHtml(inbound.subject || "(no subject)") + "</h1>" +
         '<p class="sub">Thread with ' + sender + " · to " + mailbox + "</p></div>" +
-        '<p class="muted"><a href="/inbox' + tokenParam + '">&larr; Back to the inbox</a></p>' +
+        '<p class="muted"><a href="/inbox' + tokenParam + '">&larr; Back to the ' + view + "</a></p>" +
         '<div class="thread-msgs">' + msgHtml + "</div>" +
-        '<div class="card reply-card">' +
+        (inbound.trashed
+          ? '<div class="card reply-card"><p class="muted">This thread is in the trash — replying is disabled.</p>' +
+            '<div class="reply-foot">' +
+            '<button type="button" id="thread-restore" class="btn small">Restore to inbox</button>' +
+            '<button type="button" id="thread-purge" class="btn ghost small">Delete forever</button>' +
+            "</div>" +
+            '<div class="status" id="reply-status"></div></div>'
+          : '<div class="card reply-card">' +
         "<h2>Reply</h2>" +
-        '<p class="muted">From <strong>' + mailbox + "</strong> to " + sender +
-        " — the signature is added automatically.</p>" +
+        '<p class="muted">From <strong>' + mailbox + "</strong> — replying to <span id=\"reply-target\">the latest message</span>. The signature is added automatically.</p>" +
         '<form id="reply-form">' +
         '<input id="reply-name" type="text" placeholder="Your name" value="' +
         escapeHtml((rn && rn.value) || "") + '">' +
         '<textarea id="reply-body" rows="6" placeholder="Your reply…" required></textarea>' +
         '<div class="reply-foot">' +
         '<button type="submit" class="btn">Send reply</button>' +
-        '<button type="button" id="thread-delete" class="btn ghost small">Delete thread</button>' +
+        '<button type="button" id="thread-delete" class="btn ghost small">Move to trash</button>' +
         "</div>" +
         '<div class="status" id="reply-status"></div>' +
-        "</form></div>" +
+        "</form></div>") +
         "<script>(function () {" +
         "var thread = " + JSON.stringify(inbound.id) + ";" +
         "var token = " + JSON.stringify(token) + ";" +
@@ -4177,30 +4354,57 @@ async function renderInboxPage(env, token, showLogout, threadParam) {
         "var body = document.getElementById('reply-body').value;" +
         "if (!body.trim()) { setStatus(status, 'Write a reply first.', 'error'); return; }" +
         "var btn = form.querySelector('button[type=submit]'); btn.disabled = true;" +
-        "post('/inbox/reply', { thread: thread, name: name, body: body }).then(function (d) {" +
+        "post('/inbox/reply', { thread: thread, name: name, body: body, reply_to: (window.replyTarget && window.replyTarget.mid) || '' }).then(function (d) {" +
         "if (d && d.success) { setStatus(status, 'Reply sent — it is in the thread below. Reloading…', 'ok'); setTimeout(function () { location.reload(); }, 900); }" +
         "else { setStatus(status, (d && d.error) || 'Could not send the reply.', 'error'); btn.disabled = false; }" +
         "}).catch(function (err) { setStatus(status, 'Network error: ' + err, 'error'); btn.disabled = false; });" +
         "});" +
         "var del = document.getElementById('thread-delete');" +
-        "del.addEventListener('click', function () {" +
-        "if (!window.confirm('Delete the whole thread?')) return;" +
+        "if (del) del.addEventListener('click', function () {" +
+        "if (!window.confirm('Move the whole thread to the trash?')) return;" +
         "del.disabled = true;" +
         "post('/inbox/remove', { thread: thread }).then(function () {" +
         "window.location.href = '/inbox' + (token ? '?token=' + encodeURIComponent(token) : ''); });" +
         "});" +
+        "var rst = document.getElementById('thread-restore');" +
+        "if (rst) rst.addEventListener('click', function () {" +
+        "rst.disabled = true;" +
+        "post('/inbox/restore', { thread: thread }).then(function () {" +
+        "window.location.href = '/inbox' + (token ? '?token=' + encodeURIComponent(token) : ''); });" +
+        "});" +
+        "var prg = document.getElementById('thread-purge');" +
+        "if (prg) prg.addEventListener('click', function () {" +
+        "if (!window.confirm('Delete this thread forever? This cannot be undone.')) return;" +
+        "prg.disabled = true;" +
+        "post('/inbox/purge', { thread: thread }).then(function () {" +
+        "window.location.href = '/inbox?box=trash' + (token ? '&token=' + encodeURIComponent(token) : ''); });" +
+        "});" +
+        "document.querySelectorAll('.msg-reply-btn').forEach(function (b) {" +
+        "b.addEventListener('click', function () {" +
+        "window.replyTarget = { mid: b.getAttribute('data-mid'), who: b.getAttribute('data-who') };" +
+        "var t = document.getElementById('reply-target');" +
+        "if (t) t.textContent = window.replyTarget.who + ' — that exact message';" +
+        "var ta = document.getElementById('reply-body');" +
+        "if (ta) { ta.focus(); ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); }" +
+        "});" +
+        "});" +
         "})();</scr" + "ipt>";
     }
   } else {
+    const trashFilter = view === "trash" ? "1" : "0";
     const unread = await env.DB.prepare(
-      "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND read = 0"
+      "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND read = 0 AND trashed = 0"
     ).first();
     const unreadCount = (unread && Number(unread.c)) || 0;
+    const trashQ = await env.DB.prepare(
+      "SELECT COUNT(DISTINCT COALESCE(thread_root, id))::int AS c FROM inbox WHERE trashed = 1"
+    ).first();
+    const trashCount = (trashQ && Number(trashQ.c)) || 0;
     const threads = await env.DB.prepare(
-      "SELECT i.id, i.from_address, i.from_name, i.to_address, i.subject, i.body, i.read, i.created_at, " +
-      "(SELECT COUNT(*)::int FROM inbox r WHERE r.thread_root = i.thread_root AND r.direction = 'reply') AS reply_count, " +
-      "(SELECT MAX(created_at) FROM inbox m WHERE m.thread_root = i.thread_root) AS last_at " +
-      "FROM inbox i WHERE i.direction = 'in' " +
+      "SELECT i.id, i.from_address, i.from_name, i.to_address, i.subject, i.body, i.read, i.trashed, i.created_at, " +
+      "(SELECT COUNT(*)::int FROM inbox r WHERE r.thread_root = COALESCE(i.thread_root, i.id) AND r.direction = 'reply') AS reply_count, " +
+      "(SELECT MAX(created_at) FROM inbox m WHERE m.thread_root = COALESCE(i.thread_root, i.id)) AS last_at " +
+      "FROM inbox i WHERE i.direction = 'in' AND i.trashed = " + trashFilter + " " +
       "ORDER BY last_at DESC NULLS LAST, i.id DESC LIMIT 100"
     ).all();
     const rows = (threads.results || []).map(function (t) {
@@ -4219,18 +4423,30 @@ async function renderInboxPage(env, token, showLogout, threadParam) {
       );
     }).join("");
 
+    const tab = (label, href, active) =>
+      '<a class="inbox-tab' + (active ? " active" : "") + '" href="' + href + '">' + label + "</a>";
+    const tabs =
+      tab("Inbox", "/inbox" + tokenParam, view === "inbox") +
+      tab("Trash" + (trashCount ? " (" + trashCount + ")" : ""), "/inbox?box=trash" + (token ? "&token=" + encodeURIComponent(token) : ""), view === "trash");
+    const exportBtn =
+      '<a class="btn ghost small inbox-export" href="/inbox/export' + (token ? "?token=" + encodeURIComponent(token) : "") + '">Export CSV</a>';
+
     content =
-      '<div class="page-head"><h1>Inbox</h1>' +
-      '<p class="sub">Incoming mail for your domains, delivered by Cloudflare Email Routing. ' +
-      "Replies stay in the same thread, signatures included.</p></div>" +
-      (unreadCount
+      '<div class="page-head inbox-head"><h1>Inbox</h1>' + exportBtn + "</div>" +
+      '<p class="sub inbox-sub">Incoming mail for your domains, delivered by Cloudflare Email Routing. ' +
+      "Replies stay in the same thread, signatures included.</p>" +
+      '<div class="inbox-tabs">' + tabs + "</div>" +
+      (view === "inbox" && unreadCount
         ? '<p class="muted inbox-unread-note">' + unreadCount + " unread</p>"
         : "") +
       '<div class="card inbox-list">' +
-      (rows || '<p class="muted">Nothing here yet. Turn on Email Routing for your domain ' +
-        "(Cloudflare dashboard → Email → Email Routing → enable, then point the " +
-        "catch-all rule at this Worker) and mail to any address at your domains " +
-        "lands right here.</p>") +
+      (rows || (view === "trash"
+        ? '<div class="inbox-empty"><p class="muted">The trash is empty.</p></div>'
+        : '<div class="inbox-empty">' +
+          '<p class="muted">Nothing here yet. Turn on Email Routing for your domain ' +
+          "(Cloudflare dashboard → Email → Email Routing → enable, then point the " +
+          "catch-all rule at this Worker) and mail to any address at your domains " +
+          "lands right here.</p></div>")) +
       "</div>";
   }
 
@@ -4283,6 +4499,9 @@ function renderShell(o) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
 <title>${o.title}</title>
 <style>
  ${SHARED_CSS}
@@ -4392,7 +4611,7 @@ function renderPage(domains, token, showLogout, sigTemplate) {
   const domainsJson = JSON.stringify(domains).replace(/</g, "\\u003c");
   const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
   const blockedJson = JSON.stringify(Array.from(BLOCKED_EXTS)).replace(/</g, "\\u003c");
-  const sigJson = JSON.stringify(sigTemplate || DEFAULT_SIGNATURE).replace(/</g, "\\u003c");
+  const sigJson = JSON.stringify(normalizeUserSignature(sigTemplate)).replace(/</g, "\\u003c");
 
   // The picker appears with two or more domains; the first is the default.
   const domainOptions = domains
@@ -4448,7 +4667,7 @@ function renderPage(domains, token, showLogout, sigTemplate) {
     <div class="hint" id="attachment-hint">Optional — any file type accepted. Up to 10 files, 10 MB each, 25 MB total. Types email providers refuse (like .js or .exe) travel as a .zip with the original file inside. Archived with the message in your database and sent via Resend.</div>
     <details class="sig-editor">
       <summary>Signature</summary>
-      <p class="hint">Added automatically to every outgoing message. {name} and {email} fill in from the From fields; [text](url) becomes a link. Empty restores the default.</p>
+      <p class="hint">Your signature — added automatically to every outgoing message, with "Sent from outbox" always underneath it. {name} and {email} fill in from the From fields; [text](url) becomes a link. Empty restores the default.</p>
       <textarea id="sig-template" rows="4"></textarea>
       <div class="row"><button type="button" id="sig-save" class="btn ghost small">Save signature</button></div>
       <div class="status" id="sig-status"></div>
