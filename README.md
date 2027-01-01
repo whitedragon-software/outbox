@@ -4,7 +4,11 @@ A single-file Cloudflare Worker that sends email through Resend from your own
 domains: a compose form (To, CC and BCC) with live HTML preview and file
 attachments of any type, a complete send history in Neon Postgres with
 rendered previews, receiving — incoming mail for your domains lands in an
-inbox and replies stay in the same thread — all in a ProtonMail-style
+inbox and replies stay in the same thread — and a ProtonMail-style
+layout: a slim top bar (menu, brand, theme, log out), a folder sidebar
+that becomes a slide-in drawer on phones, and Inbox/Trash as category
+tabs with live counts. (The color theme itself is the 0.15.1 one,
+unchanged.) all in a ProtonMail-style
 interface with a dark sidebar, purple accents and the Inter typeface.
 and downloadable attachments, whole-archive search, one-click CSV export and
 import, an Automation tab — mailing lists plus scheduled sends ("every
@@ -642,6 +646,21 @@ no script block: its auto-submit is one inline `onchange` attribute.
 
 ---
 
+## The layout
+
+The shell follows the mail-client arrangement ProtonMail uses. A slim
+top bar runs across every page: on phones it holds the menu button, the
+Outbox brand, the theme toggle and Log out; on desktop the same bar keeps
+the brand and the theme/log-out controls while the folder list sits in
+the sidebar. The sidebar lists the folders — Compose, Inbox, Sent,
+Automation, Usage, Domains — with your sending domains and the delivery
+credit at the bottom. Up to 860 px the sidebar hides and slides in as a
+drawer over a dimmed backdrop (the menu button opens it; a folder tap or
+the backdrop closes it). Inside the Inbox, the Inbox/Trash tabs render as
+a category strip with live counts — unread on the Inbox tab, deleted
+threads on the Trash tab — and the Export CSV button sits at the right
+end of the same strip. The strip scrolls sideways on narrow screens.
+
 ## Quick test checklist
 
 1. Fresh deploy: the compose page points you to `/domains`; add a domain
@@ -751,14 +770,17 @@ no script block: its auto-submit is one inline `onchange` attribute.
     Answer from your personal mail client — the follow-up joins the same
     thread (the threading headers do the grouping). Delete the thread when
     done testing.
-26. Move a thread to the trash — it leaves the inbox and the unread count;
+26. On a phone (or a narrow window), tap the menu button — the folder
+    drawer slides in over a dimmed backdrop; opening a folder closes it.
+    The Inbox/Trash tabs scroll sideways and keep their counts.
+27. Move a thread to the trash — it leaves the inbox and the unread count;
     the Trash tab lists it, Restore brings it back, Delete forever purges
     it after a confirm. Export CSV on the inbox page downloads every
     received message and reply (trashed included) with a folder column.
-27. Use the Reply button on an older message in a conversation — the
+28. Use the Reply button on an older message in a conversation — the
     threading headers point at that exact message. Reply to one of your
     own replies — it answers that reply's recipient.
-28. Set one more schedule as **Custom interval** — say every 2 hours. The
+29. Set one more schedule as **Custom interval** — say every 2 hours. The
     form swaps the weekday/time/timezone fields for a length + unit pair;
     the row reads "Every 2 hours (custom interval)" with a next-run line
     exactly one interval after you saved, and nothing fires immediately.
