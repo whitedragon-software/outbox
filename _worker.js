@@ -3906,24 +3906,24 @@ const SHARED_CSS = `
   html[data-theme="dark"] { color-scheme: dark; }
 
   :root {
-    --bg: #f6f7f9;
-    --bg-soft: #fbfbfc;
-    --fg: #14181f;
-    --muted: #646d7d;
-    --border: #e5e8ee;
-    --border-strong: #c8cdd8;
+    --bg: #f3f4f8;
+    --bg-soft: #f8f8fb;
+    --fg: #1a1d24;
+    --muted: #676e7e;
+    --border: #e4e6ec;
+    --border-strong: #c6cad4;
     --card: #ffffff;
-    --accent: #4f46e5;
-    --accent-hover: #4338ca;
-    --accent-soft: #eef1fe;
+    --accent: #6d4aff;
+    --accent-hover: #5b3be0;
+    --accent-soft: #efeaff;
     --accent-fg: #ffffff;
     --ghost-bg: #ffffff;
-    --ghost-hover: #f1f3f7;
+    --ghost-hover: #f0f1f6;
     --input-bg: #ffffff;
-    --input-border: #ccd2dd;
-    --focus: #4f46e5;
-    --ring: rgba(79, 70, 229, 0.22);
-    --hover: #f1f3f7;
+    --input-border: #cbd0da;
+    --focus: #6d4aff;
+    --ring: rgba(109, 74, 255, 0.24);
+    --hover: #f0f1f6;
     --ok: #0e9268;
     --ok-soft: #e6f5ef;
     --err: #d92c20;
@@ -3931,35 +3931,52 @@ const SHARED_CSS = `
     --chart-bar: var(--accent);
     --code-bg: #f7f8fa;
     --code-border: #e8eaef;
-    --shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 1px 3px rgba(16, 24, 40, 0.06);
+    --shadow: 0 1px 2px rgba(20, 18, 40, 0.06), 0 2px 6px rgba(20, 18, 40, 0.05);
+    /* Proton-style dark rail, in both themes */
+    --side-bg: #1d2028;
+    --side-fg: #e9eaf0;
+    --side-muted: #9aa1b2;
+    --side-border: rgba(255, 255, 255, 0.07);
+    --side-hover: rgba(255, 255, 255, 0.055);
+    --side-active: rgba(109, 74, 255, 0.34);
+    --side-card: rgba(255, 255, 255, 0.05);
+    --side-card-border: rgba(255, 255, 255, 0.10);
   }
   html[data-theme="dark"] {
-    --bg: #0c0e12;
-    --bg-soft: #101319;
+    --bg: #0e1014;
+    --bg-soft: #12141a;
     --fg: #e8eaf0;
     --muted: #98a1b3;
-    --border: #242a35;
+    --border: #262c37;
     --border-strong: #3a4252;
-    --card: #12151b;
-    --accent: #818cf8;
-    --accent-hover: #9da7fb;
-    --accent-soft: rgba(129, 140, 248, 0.14);
-    --accent-fg: #0c0e12;
+    --card: #14171e;
+    --accent: #9d85ff;
+    --accent-hover: #b3a2ff;
+    --accent-soft: rgba(157, 133, 255, 0.15);
+    --accent-fg: #14121f;
     --ghost-bg: transparent;
-    --ghost-hover: #1a1f28;
-    --input-bg: #0e1117;
+    --ghost-hover: #1c2029;
+    --input-bg: #101319;
     --input-border: #3a4252;
-    --focus: #818cf8;
-    --ring: rgba(129, 140, 248, 0.30);
-    --hover: #1a1f28;
+    --focus: #9d85ff;
+    --ring: rgba(157, 133, 255, 0.30);
+    --hover: #1c2029;
     --ok: #34d399;
     --ok-soft: rgba(52, 211, 153, 0.12);
     --err: #f0716a;
     --err-soft: rgba(240, 113, 106, 0.12);
     --chart-bar: var(--accent);
-    --code-bg: #0e1117;
-    --code-border: #242a35;
+    --code-bg: #101319;
+    --code-border: #262c37;
     --shadow: none;
+    --side-bg: #15171d;
+    --side-fg: #e9eaf0;
+    --side-muted: #8e96a6;
+    --side-border: rgba(255, 255, 255, 0.06);
+    --side-hover: rgba(255, 255, 255, 0.05);
+    --side-active: rgba(157, 133, 255, 0.26);
+    --side-card: rgba(255, 255, 255, 0.04);
+    --side-card-border: rgba(255, 255, 255, 0.09);
   }
 
   body {
@@ -3984,8 +4001,8 @@ const SHARED_CSS = `
   .sidebar {
     flex: none;
     width: 236px;
-    background: var(--bg-soft);
-    border-right: 1px solid var(--border);
+    background: var(--side-bg);
+    border-right: 1px solid var(--side-border);
     display: flex;
     flex-direction: column;
     padding: 20px 14px 18px;
@@ -4002,17 +4019,19 @@ const SHARED_CSS = `
     font-size: 15.5px;
     font-weight: 700;
     letter-spacing: -0.01em;
+    color: var(--side-fg);
   }
   .brand-icon {
     flex: none;
     width: 34px;
     height: 34px;
     border-radius: 10px;
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: linear-gradient(135deg, #6d4aff, #9d85ff);
+    color: #ffffff;
     display: flex;
     align-items: center;
     justify-content: center;
+    box-shadow: 0 2px 8px rgba(109, 74, 255, 0.35);
   }
   .nav { display: flex; flex-direction: column; gap: 3px; }
   .nav-link {
@@ -4021,17 +4040,17 @@ const SHARED_CSS = `
     gap: 10px;
     padding: 9px 12px;
     border-radius: 10px;
-    color: var(--fg);
+    color: var(--side-fg);
     text-decoration: none;
     font-size: 13.5px;
     font-weight: 500;
     transition: background 0.14s ease, color 0.14s ease;
   }
   .nav-link svg { flex: none; opacity: 0.72; }
-  .nav-link:hover { background: var(--hover); }
-  .nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .nav-link:hover { background: var(--side-hover); }
+  .nav-link.active { background: var(--side-active); color: #ffffff; font-weight: 600; }
   .nav-link.active svg { opacity: 1; }
-  .nav-badge { margin-left: auto; background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; line-height: 1.4; }
+  .nav-badge { margin-left: auto; background: #6d4aff; color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; line-height: 1.4; }
 
   .side-bottom { margin-top: auto; padding-top: 14px; display: flex; flex-direction: column; gap: 10px; }
   .theme-toggle {
@@ -4039,17 +4058,17 @@ const SHARED_CSS = `
     align-items: center;
     width: 100%;
     padding: 9px 11px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--side-card-border);
     border-radius: 10px;
-    background: var(--ghost-bg);
-    color: var(--fg);
+    background: var(--side-card);
+    color: var(--side-fg);
     font: inherit;
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
     transition: background 0.14s ease, border-color 0.14s ease;
   }
-  .theme-toggle:hover { background: var(--ghost-hover); border-color: var(--border-strong); }
+  .theme-toggle:hover { background: var(--side-hover); border-color: var(--side-card-border); }
   .theme-toggle .when-light,
   .theme-toggle .when-dark { display: none; align-items: center; gap: 9px; }
   html:not([data-theme="dark"]) .theme-toggle .when-light { display: flex; }
@@ -4060,10 +4079,10 @@ const SHARED_CSS = `
     gap: 9px;
     width: 100%;
     padding: 9px 11px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--side-card-border);
     border-radius: 10px;
-    background: var(--ghost-bg);
-    color: var(--fg);
+    background: var(--side-card);
+    color: var(--side-fg);
     font: inherit;
     font-size: 13px;
     font-weight: 500;
@@ -4071,10 +4090,10 @@ const SHARED_CSS = `
     cursor: pointer;
     transition: background 0.14s ease, border-color 0.14s ease;
   }
-  .logout-btn:hover { background: var(--ghost-hover); border-color: var(--border-strong); }
-  .side-foot { padding: 0 10px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .logout-btn:hover { background: var(--side-hover); border-color: var(--side-card-border); }
+  .side-foot { padding: 0 10px; font-size: 12px; color: var(--side-muted); line-height: 1.5; }
   .foot-domain {
-    color: var(--fg);
+    color: var(--side-fg);
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
@@ -4087,7 +4106,7 @@ const SHARED_CSS = `
   .content.narrow { max-width: 620px; }
   .content.wide { max-width: 1020px; }
   .page-head { margin: 0 0 22px; }
-  .page-head h1 { font-size: 21px; margin: 0 0 4px; letter-spacing: -0.02em; }
+  .page-head h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.02em; font-weight: 700; }
   .page-head .sub { color: var(--muted); font-size: 13.5px; margin: 0; }
 
   .card {
@@ -4233,6 +4252,7 @@ const INBOX_CSS = `
   .msg-when { margin-left: auto; font-size: 12px; }
   .msg-body { white-space: pre-wrap; font-size: 14px; line-height: 1.55; word-break: break-word; }
   .msg-frame { width: 100%; min-height: 320px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+  html[data-theme="dark"] .msg-frame { background: #ffffff; color: #111; }
   .reply-card textarea { min-height: 120px; resize: vertical; margin-bottom: 10px; }
   .reply-foot { display: flex; gap: 10px; align-items: center; margin-top: 4px; }
   .inbox-unread-note { margin: -6px 0 10px; }
