@@ -681,17 +681,25 @@ button right under it, then the folders: **Inbox** (unread badge),
 **Starred**, **Drafts** (count), **Sent**, **Archive**, **Spam** and
 **Trash**, then any custom **Folders** and **Labels** you create in
 Settings, then Automation. Your domains and the delivery credit sit at
-the bottom.
+the bottom. A chevron in the header **collapses the rail to icons**
+(Proton-style) and back — the choice is remembered, and the composer
+pane reflows to use the wider space.
 
 **The top bar** holds the folder-drawer button on small screens and, on
 the right, the **Settings gear**, the theme toggle and Log out.
 
-**New message** opens a floating composer window over the mailbox (the
-way ProtonMail and Outlook write mail): To, Subject, the message,
-attachments — Send delivers through Resend with your signature and
-attachment rules intact; **Save draft** keeps it in the Drafts folder to
-finish later. The full-page composer still exists at `/compose` for
-direct links.
+**New message** opens the **Proton Mail composer**: a full-height pane
+that fills the whole window except the sidebar (no backdrop, no floating
+card — on phones it covers everything). It carries a From selector
+across your verified domains, the To row with **Cc / Bcc** buttons that
+reveal the extra fields, the subject, the body, and an **Attach files**
+button (the browser's localized file-picker control is hidden behind a
+styled English button; picked files show as removable chips). Send
+delivers through Resend with your signature and attachment rules intact;
+**Save draft** keeps the message in the Drafts folder to finish later.
+The composer fragment is prefetched after the mailbox settles, so the
+window opens instantly. The full-page composer still exists at
+`/compose` for direct links.
 
 **A conversation** opens in place of the old list: every message carries
 a Reply button (the threading headers point at that exact message), plus
