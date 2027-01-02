@@ -678,9 +678,9 @@ exactly like a real mail client.
 
 **The sidebar** carries the Outbox name with a purple **New message**
 button right under it, then the folders: **Inbox** (unread badge),
-**Starred**, **Drafts** (count), **Sent**, **Archive**, **Spam** and
-**Trash**, then any custom **Folders** and **Labels** you create in
-Settings, then Automation. Your domains and the delivery credit sit at
+**Starred**, **Drafts** (count), **Sent**, **Archive**, **Spam**,
+**Trash** and **Snoozed**, then any custom **Folders** and **Labels**
+you create in Settings, then **Automation** and **Usage**. Your domains and the delivery credit sit at
 the bottom. A chevron in the header **collapses the rail to icons**
 (Proton-style) and back — the choice is remembered, and the composer
 pane reflows to use the wider space.
@@ -710,19 +710,21 @@ thread-wide actions — star, archive, spam, trash — and the label picker.
 The gear in the top bar opens a Proton-style settings hub with a section
 list on the left:
 
-- **Appearance** — theme (System / Light / Dark) and an accent palette
-  (Purple / Indigo / Teal / Rose). Both apply everywhere immediately;
-  the top-bar theme toggle stays in sync with the setting.
+- **Appearance** — theme (System / Light / Dark), an accent palette
+  (Purple / Indigo / Teal / Rose) and **Messages per page** (10 / 25 /
+  50 / 100) driving the mailbox pager. All apply immediately; the
+  top-bar theme toggle stays in sync with the setting.
 - **Language & time** — 12/24-hour time format and a display timezone;
   mailbox timestamps convert in your browser (the archive itself stays
   UTC). The interface language is English for now.
 - **Domain names** — the sending-domain list (formerly its own page;
   the old `/domains` links keep working). Each domain still needs to be
   verified in Resend before mail delivers.
-- **Folders & labels** — create color-coded folders and labels; they
-  appear in the sidebar immediately. Labels tag conversations without
-  moving them; folders move them out of the inbox. Deleting a label
-  un-tags everything it touched.
+- **Folders & labels** — create color-coded folders and labels with a
+  swatch picker (colors render as colored dots everywhere, never as hex
+  text); they appear in the sidebar instantly without a reload. Labels
+  tag conversations without moving them; folders move them out of the
+  inbox. Deleting un-tags everything it touched, also in place.
 - **Dashboard ↗** — the usage meter lives at `/usage`, as always.
 
 ## Quick test checklist
