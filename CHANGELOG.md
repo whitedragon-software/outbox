@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.16.1
+
+### Fixed
+- **The sidebar collapse actually works now.** The collapse, theme-sync
+  and mobile-drawer bindings ran while the page was still parsing (the
+  shell script lives in <head>), so the elements did not exist yet and
+  every listener silently no-oped — the collapse button did nothing and
+  the mobile drawer button was dead too. All of them now wait for
+  DOMContentLoaded, and the collapse chevron carries its real icon (it
+  previously rendered as literal template text).
+- The mailbox **fills the window edge-to-edge** the way Proton does: no
+  floating card, no wasted margins — the tab strip, the message list and
+  the reading view span the full content area on every mailbox page.
+
+### Added
+- **The Proton reading pane.** Opening a conversation shows the mail
+  toolbar: **Mark as unread, Delete, Archive, Move to spam, Move to
+  folder, Label as, Snooze** (with a Snoozed folder and unsnooze) and
+  **previous / next conversation** arrows on the right.
+- **Per-message widgets** under each message's From/To header lines:
+  star, mark as unread, delete, move and label, plus a **⋯ dropdown**
+  with Star, Archive, Move to spam, **Export** (.txt download),
+  **Print**, **View message details**, **View headers** and **View HTML**
+  (flips a message between its text and HTML rendering).
+- **Mailing-list banner with Unsubscribe.** Inbound mail with
+  List-Unsubscribe / List-Id headers shows a banner — "This message is
+  from a mailing list" — with an **Unsubscribe** button on the right that
+  follows the mailto: or https: target from the header.
+
+### Changed (supersedes the first 0.16.1 drop)
+- The composer keeps its earlier fixes: instant open (prefetch + cache),
+  the full-height pane right of the sidebar, CC/BCC rows, the From
+  selector and the English Attach files button over the hidden file
+  input.
+
+### Verified
+- The integration suite grew to **226 checks**: the collapse control and
+  its persistence, the full-bleed mailbox, the reading-pane toolbar and
+  prev/next, snooze/unsnooze, per-message flags (unread/star/delete),
+  export/print/details markup, the mailing-list detection, banner and
+  unsubscribe target, and every 0.16.0 flow.
+
 ## 0.16.0
 
 ### Added
