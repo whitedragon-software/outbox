@@ -717,10 +717,20 @@ const PG_SCHEMA_STATEMENTS = [
     "thread_root INTEGER, " +
     "read INTEGER NOT NULL DEFAULT 0, " +
     "trashed INTEGER NOT NULL DEFAULT 0, " +
+    "folder TEXT NOT NULL DEFAULT 'inbox', " +
+    "starred INTEGER NOT NULL DEFAULT 0, " +
+    "labels TEXT NOT NULL DEFAULT '', " +
     "resend_id TEXT, " +
     "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
     ")",
   "CREATE INDEX IF NOT EXISTS idx_inbox_thread ON inbox (thread_root)",
+  "CREATE TABLE IF NOT EXISTS labels (" +
+    "id SERIAL PRIMARY KEY, " +
+    "name TEXT NOT NULL UNIQUE, " +
+    "color TEXT NOT NULL DEFAULT '#6d4aff', " +
+    "kind TEXT NOT NULL DEFAULT 'label', " +
+    "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
+    ")",
   "CREATE TABLE IF NOT EXISTS automations (" +
     "id SERIAL PRIMARY KEY, " +
     "name TEXT NOT NULL, " +
@@ -772,6 +782,12 @@ const PG_COLUMN_MIGRATIONS = [
   pgAddColumn("automations", "interval_minutes", "INTEGER"),
   pgAddColumn("automations", "interval_anchor", "INTEGER"),
   pgAddColumn("inbox", "trashed", "INTEGER NOT NULL DEFAULT 0"),
+  pgAddColumn("inbox", "folder", "TEXT NOT NULL DEFAULT 'inbox'"),
+  pgAddColumn("inbox", "starred", "INTEGER NOT NULL DEFAULT 0"),
+  pgAddColumn("inbox", "labels", "TEXT NOT NULL DEFAULT ''"),
+  // one-time carry-over: 0.15.x marked trash with the trashed flag —
+  // 0.16.0 keeps trash as a folder value instead
+  "UPDATE inbox SET folder = 'trash' WHERE trashed = 1 AND folder = 'inbox'",
 ];
 
 async function ensureSchema(env) {
@@ -910,8 +926,17 @@ async function handleRequest(request, env, ctx) {
       });
     }
 
-    // The email form
+    // The mailbox: landing on / opens the Inbox (Proton-style).
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+      const denied = await requirePage(request, env, url);
+      if (denied) return denied;
+      const token = url.searchParams.get("token") || "";
+      return renderMailboxPage(env, token, showLogout, "inbox", null);
+    }
+
+    // The full-page composer (the New message button opens it as a modal
+    // over the mailbox instead; this page stays for direct links).
+    if (request.method === "GET" && url.pathname === "/compose") {
       if (!env.RESEND_KEY) {
         return new Response(
           "Worker is not configured. Set the RESEND_KEY environment variable.",
@@ -934,10 +959,14 @@ async function handleRequest(request, env, ctx) {
           '<p class="muted">Add your first domain to start sending.</p>' +
           '<a class="btn" href="/domains' + tokenParam + '">Add a domain</a>' +
           "</div>";
+        const sideNav = await buildMailboxNav(env, token, "compose");
         return new Response(
           renderShell({
-            title: "Outbox",
+            title: "New message — Outbox",
             active: "compose",
+            mailboxMode: true,
+            mailboxMode: true,
+            sideNav: sideNav,
             token: token,
             domains: domains,
             showLogout: showLogout,
@@ -948,7 +977,7 @@ async function handleRequest(request, env, ctx) {
       }
 
       return new Response(
-        renderPage(domains, token, showLogout, await getSignatureTemplate(env)),
+        renderPage(domains, token, showLogout, await getSignatureTemplate(env), await getUiPrefs(env), await buildMailboxNav(env, token, "compose")),
         { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
       );
     }
@@ -1032,6 +1061,8 @@ async function handleRequest(request, env, ctx) {
         return new Response("Failed to read from the database: " + err.message, { status: 500 });
       }
 
+      const prefs = await getUiPrefs(env);
+      const sideNav = await buildMailboxNav(env, token, "sent");
       return new Response(
         renderSentPage(rows, token, domains, showLogout, {
           q: q,
@@ -1040,7 +1071,7 @@ async function handleRequest(request, env, ctx) {
           totalMatches: totalMatches,
           notice: showNotice ? notice : null,
           importError: String(url.searchParams.get("import_error") || ""),
-        }),
+        }, sideNav, prefs),
         { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
       );
     }
@@ -1190,7 +1221,7 @@ async function handleRequest(request, env, ctx) {
       // doesn't affect it, and no database means no card at all.
       const storage = env.DB ? await getStorageInfo(env) : null;
 
-      return new Response(renderUsagePage(stats, token, domains, showLogout, storage), {
+      return new Response(renderUsagePage(stats, token, domains, showLogout, storage, await buildMailboxNav(env, token, "usage"), await getUiPrefs(env)), {
         headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
       });
     }
@@ -1430,6 +1461,7 @@ async function handleRequest(request, env, ctx) {
           renderShell({
             title: "Automation — Outbox",
             active: "automation",
+            mailboxMode: true,
             token: token,
             domains: [],
             showLogout: showLogout,
@@ -1482,7 +1514,7 @@ async function handleRequest(request, env, ctx) {
         });
       });
 
-      return new Response(renderAutomationPage(domains, lists, members, autos, token, showLogout), {
+      return new Response(renderAutomationPage(domains, lists, members, autos, token, showLogout, await buildMailboxNav(env, token, "automation"), await getUiPrefs(env)), {
         headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
       });
     }
@@ -1825,8 +1857,9 @@ async function handleRequest(request, env, ctx) {
           "</div>";
         return new Response(
           renderShell({
-            title: "Inbox — Outbox",
+            title: "Mailbox — Outbox",
             active: "inbox",
+            mailboxMode: true,
             token: token,
             domains: [],
             showLogout: showLogout,
@@ -1837,8 +1870,12 @@ async function handleRequest(request, env, ctx) {
       }
       const token = url.searchParams.get("token") || "";
       const threadParam = url.searchParams.get("thread") || "";
-      const box = url.searchParams.get("box") || "";
-      return renderInboxPage(env, token, showLogout, threadParam, box);
+      let box = url.searchParams.get("box") || "inbox";
+      const folder = url.searchParams.get("folder") || "";
+      const label = url.searchParams.get("label") || "";
+      if (folder && /^\d+$/.test(folder)) box = "folder:" + folder;
+      else if (label && /^\d+$/.test(label)) box = "label:" + label;
+      return renderMailboxPage(env, token, showLogout, box, threadParam);
     }
 
     if (request.method === "POST" && url.pathname === "/inbox/reply") {
@@ -1987,7 +2024,7 @@ async function handleRequest(request, env, ctx) {
       ).bind(thread).first();
       if (!row) return json({ success: true, trashed: 0 });
       const up = await env.DB.prepare(
-        "UPDATE inbox SET trashed = 1 WHERE COALESCE(thread_root, id) = ?"
+        "UPDATE inbox SET folder = 'trash', trashed = 1 WHERE COALESCE(thread_root, id) = ?"
       ).bind(row.root).run();
       return json({ success: true, trashed: (up.meta && up.meta.changes) || 0 });
     }
@@ -2010,7 +2047,7 @@ async function handleRequest(request, env, ctx) {
       ).bind(thread).first();
       if (!row) return json({ success: false, error: "That thread no longer exists." }, 404);
       const up = await env.DB.prepare(
-        "UPDATE inbox SET trashed = 0 WHERE COALESCE(thread_root, id) = ?"
+        "UPDATE inbox SET folder = 'inbox', trashed = 0 WHERE COALESCE(thread_root, id) = ?"
       ).bind(row.root).run();
       return json({ success: true, restored: (up.meta && up.meta.changes) || 0 });
     }
@@ -2111,6 +2148,255 @@ async function handleRequest(request, env, ctx) {
         return json({ success: false, error: "Could not save the signature: " + err.message }, 500);
       }
       return json({ success: true, template: tpl });
+    }
+
+    // --- Settings (0.16.0) ---------------------------------------------
+    if (request.method === "GET" && url.pathname === "/settings") {
+      const denied = await requirePage(request, env, url);
+      if (denied) return denied;
+      const token = url.searchParams.get("token") || "";
+      const section = url.searchParams.get("s") || "appearance";
+      return renderSettingsPage(env, token, showLogout, section);
+    }
+
+    if (request.method === "POST" && url.pathname === "/settings/appearance") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const writes = [];
+      if (["system", "light", "dark"].includes(body && body.theme)) {
+        writes.push(env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('ui_theme', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ).bind(body.theme));
+      }
+      if (body && ACCENT_PALETTES[body.accent]) {
+        writes.push(env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('ui_accent', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ).bind(body.accent));
+      }
+      if (!writes.length) return json({ success: false, error: "Nothing to save." }, 400);
+      try {
+        await ensureSchema(env);
+        await env.DB.batch(writes);
+      } catch (err) {
+        return json({ success: false, error: "Could not save: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/settings/prefs") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const writes = [];
+      if (["24h", "12h"].includes(body && body.time_format)) {
+        writes.push(env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('time_format', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ).bind(body.time_format));
+      }
+      if (body && body.display_timezone !== undefined) {
+        writes.push(env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('display_timezone', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ).bind(String(body.display_timezone || "").slice(0, 60)));
+      }
+      if (!writes.length) return json({ success: false, error: "Nothing to save." }, 400);
+      try {
+        await ensureSchema(env);
+        await env.DB.batch(writes);
+      } catch (err) {
+        return json({ success: false, error: "Could not save: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/settings/labels/create") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const name = String((body && body.name) || "").trim().slice(0, 60);
+      const kind = body && body.kind === "folder" ? "folder" : "label";
+      const color = /^#[0-9a-fA-F]{6}$/.test(String((body && body.color) || ""))
+        ? String(body.color) : "#6d4aff";
+      if (!name) return json({ success: false, error: "A name is required." }, 400);
+      await ensureSchema(env);
+      try {
+        await env.DB.prepare(
+          "INSERT INTO labels (name, color, kind) VALUES (?, ?, ?)"
+        ).bind(name, color, kind).run();
+      } catch (err) {
+        if (/unique|duplicate/i.test(String(err.message || err))) {
+          return json({ success: false, error: "A folder or label with that name already exists." }, 400);
+        }
+        return json({ success: false, error: "Could not create it: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/settings/labels/remove") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try { body = await request.json(); } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      if (isNaN(id)) return json({ success: false, error: "id is required." }, 400);
+      await ensureSchema(env);
+      try {
+        await env.DB.prepare("DELETE FROM labels WHERE id = ?").bind(id).run();
+        // strip the label from every message that carries it
+        const rows = await env.DB.prepare(
+          "SELECT id, labels FROM inbox WHERE labels LIKE ?"
+        ).bind("%," + id + ",%").all();
+        for (const r of (rows.results || [])) {
+          const rest = String(r.labels || "").split(",").filter(function (x) { return x && x !== String(id); }).join(",");
+          await env.DB.prepare("UPDATE inbox SET labels = ? WHERE id = ?").bind(rest, r.id).run();
+        }
+      } catch (err) {
+        return json({ success: false, error: "Could not delete it: " + err.message }, 500);
+      }
+      return json({ success: true });
+    }
+
+    // Thread flags: star/unstar and folder moves (archive/spam/trash/
+    // inbox) plus the confirmed purge. Everything is thread-wide.
+    if (request.method === "POST" && url.pathname === "/inbox/flag") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const thread = parseInt(body && body.thread, 10);
+      const action = String((body && body.action) || "");
+      if (isNaN(thread)) return json({ success: false, error: "thread is required." }, 400);
+      await ensureSchema(env);
+      const row = await env.DB.prepare(
+        "SELECT COALESCE(thread_root, id) AS root FROM inbox WHERE id = ?"
+      ).bind(thread).first();
+      if (!row) return json({ success: false, error: "That message no longer exists." }, 404);
+      const root = row.root;
+
+      if (action === "star" || action === "unstar") {
+        await env.DB.prepare(
+          "UPDATE inbox SET starred = CASE WHEN starred = 1 THEN 0 ELSE 1 END " +
+          "WHERE COALESCE(thread_root, id) = ?"
+        ).bind(root).run();
+        return json({ success: true, action: action });
+      }
+      if (action === "archive" || action === "spam" || action === "inbox" || action === "trash") {
+        const folder = action === "inbox" ? "inbox" : action;
+        const upd = await env.DB.prepare(
+          "UPDATE inbox SET folder = ?, trashed = CASE WHEN ? = 'trash' THEN 1 ELSE 0 END " +
+          "WHERE COALESCE(thread_root, id) = ?"
+        ).bind(folder, folder, root).run();
+        return json({ success: true, moved: (upd.meta && upd.meta.changes) || 0 });
+      }
+      if (action === "label" || action === "unlabel") {
+        const lid = parseInt(body && body.label, 10);
+        if (isNaN(lid)) return json({ success: false, error: "label id is required." }, 400);
+        const rows = await env.DB.prepare(
+          "SELECT id, labels FROM inbox WHERE COALESCE(thread_root, id) = ?"
+        ).bind(root).all();
+        for (const r of (rows.results || [])) {
+          // labels ride with boundary commas (",3,17,") so any position matches
+          const parts = String(r.labels || "").split(",").filter(Boolean);
+          const has = parts.indexOf(String(lid)) !== -1;
+          let next;
+          if (action === "label" && !has) next = "," + parts.concat([String(lid)]).join(",") + ",";
+          else if (action === "unlabel" && has) next = "," + parts.filter(function (p) { return p !== String(lid); }).join(",") + ",";
+          else continue;
+          await env.DB.prepare("UPDATE inbox SET labels = ? WHERE id = ?").bind(next === "," ? "" : next, r.id).run();
+        }
+        return json({ success: true, action: action });
+      }
+      if (action === "purge") {
+        const del = await env.DB.prepare(
+          "DELETE FROM inbox WHERE COALESCE(thread_root, id) = ?"
+        ).bind(root).run();
+        return json({ success: true, purged: (del.meta && del.meta.changes) || 0 });
+      }
+      return json({ success: false, error: "Unknown action." }, 400);
+    }
+
+    // Drafts: save (insert or update), then open/send/delete from the
+    // Drafts view. A draft is an inbox row with direction = 'draft'.
+    if (request.method === "POST" && url.pathname === "/inbox/draft") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const to = String((body && body.to) || "").trim().slice(0, 2000);
+      const subject = String((body && body.subject) || "").trim().slice(0, 500);
+      const draftBody = String((body && body.body) === undefined ? "" : body.body).slice(0, 400000);
+      const id = parseInt(body && body.id, 10);
+      await ensureSchema(env);
+      if (!isNaN(id)) {
+        const up = await env.DB.prepare(
+          "UPDATE inbox SET to_address = ?, subject = ?, body = ? WHERE id = ? AND direction = 'draft'"
+        ).bind(to, subject, draftBody, id).run();
+        return json({ success: true, id: id, updated: (up.meta && up.meta.changes) || 0 });
+      }
+      const ins = await env.DB.prepare(
+        "INSERT INTO inbox (direction, from_address, to_address, subject, body, folder) " +
+        "VALUES ('draft', '', ?, ?, ?, 'drafts') RETURNING id"
+      ).bind(to, subject, draftBody).run();
+      return json({ success: true, id: (ins.meta && ins.meta.last_row_id) || null });
+    }
+
+    if (request.method === "POST" && url.pathname === "/inbox/draft/delete") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      if (isNaN(id)) return json({ success: false, error: "id is required." }, 400);
+      await ensureSchema(env);
+      const del = await env.DB.prepare(
+        "DELETE FROM inbox WHERE id = ? AND direction = 'draft'"
+      ).bind(id).run();
+      return json({ success: true, deleted: (del.meta && del.meta.changes) || 0 });
+    }
+
+    // The composer fragment the New message button loads into the overlay.
+    if (request.method === "GET" && url.pathname === "/compose/modal") {
+      const denied = await requirePage(request, env, url);
+      if (denied) return denied;
+      const token = url.searchParams.get("token") || "";
+      const draftId = parseInt(url.searchParams.get("draft"), 10);
+      let draft = null;
+      if (!isNaN(draftId) && env.DB) {
+        try {
+          draft = await env.DB.prepare(
+            "SELECT * FROM inbox WHERE id = ? AND direction = 'draft'"
+          ).bind(draftId).first();
+        } catch {}
+      }
+      const domains = env.DB ? await getDomains(env) : [];
+      const firstDomain = domains.length ? domains[0] : "";
+      return new Response(
+        renderComposerModal(token, firstDomain, draft),
+        { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+      );
     }
 
     // The send endpoint
@@ -3786,6 +4072,34 @@ const ICON_COMPOSE =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
   'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>';
+const ICON_STAR =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>';
+const ICON_ARCHIVE =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>';
+const ICON_SPAM =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M8.43 3.5H15.57L20.5 8.43v7.14L15.57 20.5H8.43L3.5 15.57V8.43L8.43 3.5z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>';
+const ICON_DRAFTS =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
+const ICON_TRASH =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>';
+const ICON_SETTINGS =
+  '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+const ICON_LABEL =
+  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.42 0l8.58-8.58a1 1 0 0 0 0-1.42L12 2z"/><circle cx="7" cy="7" r="1.2"/></svg>';
 const ICON_MENU =
   '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
   'stroke-width="2" stroke-linecap="round" aria-hidden="true">' +
@@ -3869,6 +4183,65 @@ const THEME_SCRIPT = `<script>
       el = el.parentNode;
     }
   });
+  // Composer overlay: the New message button (and draft rows) fetch the
+  // composer fragment and float it over the mailbox, Proton-style.
+  function closeComposer() {
+    var ov = document.getElementById("composer-overlay");
+    if (ov) { ov.hidden = true; ov.innerHTML = ""; }
+    document.body.classList.remove("composer-open");
+  }
+  window.openComposer = function (draftId) {
+    var ov = document.getElementById("composer-overlay");
+    if (!ov) return;
+    var tok = new URLSearchParams(window.location.search).get("token");
+    ov.innerHTML = '<div class="composer-loading">Loading…</div>';
+    ov.hidden = false;
+    document.body.classList.add("composer-open");
+    fetch("/compose/modal" + (draftId ? "?draft=" + encodeURIComponent(draftId) + "&" : "?") +
+      (tok ? "token=" + encodeURIComponent(tok) : ""))
+      .then(function (r) { return r.ok ? r.text() : Promise.reject(new Error("HTTP " + r.status)); })
+      .then(function (html) {
+        ov.innerHTML = '<div class="composer-window">' + html + "</div>";
+        var s = ov.querySelector("script");
+        if (s) {
+          var n = document.createElement("script");
+          n.textContent = s.textContent;
+          ov.appendChild(n);
+        }
+      })
+      .catch(function (err) {
+        ov.innerHTML = '<div class="composer-loading">Could not open the composer: ' +
+          String(err.message || err) + '</div>';
+        setTimeout(closeComposer, 2500);
+      });
+  };
+  window.closeComposer = closeComposer;
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest ? e.target.closest("[data-open-composer]") : null;
+    if (b) { e.preventDefault(); window.openComposer(); }
+    var d = e.target.closest ? e.target.closest("[data-open-draft]") : null;
+    if (d) { e.preventDefault(); window.openComposer(d.getAttribute("data-open-draft")); }
+    var c = e.target.closest ? e.target.closest("[data-close-composer]") : null;
+    if (c) { e.preventDefault(); closeComposer(); }
+  });
+  // The theme toggle also remembers the choice server-side on mailbox
+  // pages, so the Appearance setting and the quick toggle stay in sync.
+  var themeBtn = document.getElementById("theme-toggle");
+  if (themeBtn && document.querySelector(".prefs-ping")) {
+    var _oldToggle = themeBtn.click.bind(themeBtn);
+    themeBtn.addEventListener("click", function () {
+      setTimeout(function () {
+        var mode = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+        var tok = new URLSearchParams(window.location.search).get("token");
+        fetch("/settings/appearance" + (tok ? "?token=" + encodeURIComponent(tok) : ""), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ theme: mode })
+        }).catch(function () {});
+      }, 50);
+    });
+    void _oldToggle;
+  }
   // Drawer: the menu button slides the folder list in on small screens;
   // the backdrop and any nav link close it again.
   var menuBtn = document.getElementById("menu-btn");
@@ -3886,6 +4259,23 @@ const THEME_SCRIPT = `<script>
       });
     });
   }
+  // Row stars sit inside thread links — intercept, flip, and persist
+  // without navigating away.
+  document.addEventListener("click", function (e) {
+    var s = e.target.closest ? e.target.closest("[data-star]") : null;
+    if (!s) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var tok = new URLSearchParams(window.location.search).get("token");
+    fetch("/inbox/flag" + (tok ? "?token=" + encodeURIComponent(tok) : ""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thread: s.getAttribute("data-thread"), action: s.getAttribute("data-star") === "1" ? "star" : "unstar" })
+    }).then(function () {
+      s.classList.toggle("on");
+      s.setAttribute("data-star", s.getAttribute("data-star") === "1" ? "0" : "1");
+    }).catch(function () {});
+  });
   // Inbox badge: every shell page carries the (hidden) unread counter;
   // a tiny fetch fills it once the page exists.
   document.addEventListener("DOMContentLoaded", function () {
@@ -4102,6 +4492,118 @@ const SHARED_CSS = `
   .nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .nav-link.active svg { opacity: 1; }
   .nav-badge { margin-left: auto; background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; line-height: 1.4; }
+  .new-msg-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    width: 100%;
+    padding: 11px 14px;
+    margin: 0 0 16px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    border: 1px solid var(--accent);
+    border-radius: 12px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 2px 10px var(--ring);
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+  }
+  .new-msg-btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .new-msg-btn:active { transform: translateY(0.5px); }
+  .nav-section {
+    padding: 14px 12px 6px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .folder-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+  .topbar-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    color: var(--fg);
+    text-decoration: none;
+    transition: background 0.14s ease;
+  }
+  .topbar-link:hover { background: var(--hover); }
+  .composer-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(12, 14, 18, 0.5);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 0;
+  }
+  .composer-loading { margin: 40vh auto 0; color: #fff; font-size: 14px; }
+  .composer-window {
+    width: 100%;
+    max-width: 720px;
+    max-height: 92vh;
+    overflow-y: auto;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px 14px 0 0;
+    box-shadow: 0 -12px 40px rgba(12, 14, 18, 0.35);
+    padding: 0;
+  }
+  .composer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-soft);
+    border-radius: 14px 14px 0 0;
+  }
+  .composer-body { padding: 16px 18px 6px; }
+  .composer-body input[type=text], .composer-body textarea {
+    margin-bottom: 10px;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    padding: 9px 2px;
+    background: transparent;
+    box-shadow: none;
+  }
+  .composer-body input[name=to] { font-weight: 600; }
+  .composer-body textarea { min-height: 150px; resize: vertical; line-height: 1.6; }
+  .composer-body input:focus, .composer-body textarea:focus { border-bottom-color: var(--accent); box-shadow: none; }
+  .composer-hint { font-size: 12px; color: var(--muted); margin: 2px 0 10px; }
+  .composer-foot { display: flex; align-items: center; gap: 10px; padding: 4px 0 14px; }
+  .composer-space { flex: 1; }
+  .open-head { margin-bottom: 16px; }
+  .open-head-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .row-star, .star-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 8px;
+    transition: color 0.14s ease, transform 0.1s ease;
+  }
+  .row-star:hover, .star-btn:hover { color: var(--accent); background: var(--accent-soft); }
+  .row-star.on, .star-btn.on { color: #f5a623; }
+  .thread-top .row-star { width: 22px; height: 22px; }
+  @media (min-width: 720px) {
+    .composer-overlay { align-items: center; padding: 20px; }
+    .composer-window { border-radius: 14px; }
+  }
 
   .side-bottom { margin-top: auto; padding-top: 14px; display: flex; flex-direction: column; gap: 10px; }
   .theme-toggle {
@@ -4314,20 +4816,15 @@ const INBOX_CSS = `
 // reply form when ?thread= is given. Replies POST to /inbox/reply and
 // reuse the normal sending path (Resend) with the threading headers set,
 // so mail clients and this inbox agree on what belongs together.
-async function renderInboxPage(env, token, showLogout, threadParam, box) {
+async function renderMailboxPage(env, token, showLogout, view, threadId) {
   await ensureSchema(env);
   const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
-  const view = box === "trash" ? "trash" : "inbox";
-  const threadId = parseInt(threadParam, 10);
   const extraCss = INBOX_CSS;
   let content = "";
 
-  const fmtTime = (t) => escapeHtml(String(t || "").slice(0, 16)) + " UTC";
-  const who = (m) => {
-    const addr = escapeHtml(m.direction === "reply" ? m.to_address : m.from_address);
-    return escapeHtml(m.direction === "reply" ? (m.from_name || "") : (m.from_name || "")) +
-      (m.from_name ? " " : "") + '<span class="muted">&lt;' + addr + "&gt;</span>";
-  };
+  const isoUtc = (t) => String(t || "").slice(0, 19).replace(" ", "T") + "Z";
+  const fmtTime = (t) =>
+    '<span data-utc="' + isoUtc(t) + '">' + escapeHtml(String(t || "").slice(0, 16)) + " UTC</span>";
   const msgCard = function (m) {
     const label = m.direction === "reply" ? "You" : escapeHtml(m.from_name || m.from_address);
     const head =
@@ -4339,28 +4836,25 @@ async function renderInboxPage(env, token, showLogout, threadParam, box) {
     const body = m.html_body
       ? '<iframe class="msg-frame" sandbox="" srcdoc="' + escapeHtml(m.html_body) + '"></iframe>'
       : '<div class="msg-body">' + escapeHtml(m.body || "") + "</div>";
-    // Reply to ANY message in the thread: the button targets this exact
-    // message — its sender if inbound, its recipient if it is our own
-    // reply — and the threading headers cut the chain right there.
-    const who = escapeHtml(m.direction === "in"
+    const who2 = escapeHtml(m.direction === "in"
       ? (m.from_name || m.from_address)
       : (m.to_address || ""));
-    const btn = m.trashed ? "" :
+    const btn = m.direction === "draft" ? "" :
       '<button type="button" class="btn ghost small msg-reply-btn" data-mid="' +
-      escapeHtml(m.message_id || "") + '" data-who="' + who + '">Reply</button>';
+      escapeHtml(m.message_id || "") + '" data-who="' + who2 + '">Reply</button>';
     return '<div class="msg ' + (m.direction === "reply" ? "msg-reply" : "msg-in") + '">' +
       head + body + '<div class="msg-foot">' + btn + "</div></div>";
   };
 
   if (threadId && !isNaN(threadId)) {
     const inbound = await env.DB.prepare(
-      "SELECT * FROM inbox WHERE id = ? AND direction = 'in'"
+      "SELECT * FROM inbox WHERE id = ?"
     ).bind(threadId).first();
 
     if (!inbound) {
       content =
-        '<div class="page-head"><h1>Inbox</h1></div>' +
-        '<div class="card"><div class="warn">That thread no longer exists.</div>' +
+        '<div class="page-head"><h1>Mailbox</h1></div>' +
+        '<div class="card"><div class="warn">That message no longer exists.</div>' +
         '<p class="muted"><a href="/inbox' + tokenParam + '">Back to the inbox</a></p></div>';
     } else {
       const rootId = inbound.thread_root || inbound.id;
@@ -4379,20 +4873,49 @@ async function renderInboxPage(env, token, showLogout, threadParam, box) {
       );
       const mailbox = escapeHtml(inbound.to_address);
       const msgHtml = (msgs.results || []).map(msgCard).join("");
+      let labelPick = "";
+      try {
+        const labelsRes = await env.DB.prepare(
+          "SELECT * FROM labels WHERE kind = 'label' ORDER BY name ASC"
+        ).all();
+        const threadLabels = "," + String(inbound.labels || "") + ",";
+        const opts = (labelsRes.results || []).map(function (l) {
+          const has = threadLabels.indexOf("," + l.id + ",") !== -1;
+          return '<option value="' + l.id + '"' + (has ? " data-has=\"1\"" : "") + ">" +
+            (has ? "Remove" : "Apply") + ": " + escapeHtml(l.name) + "</option>";
+        }).join("");
+        if (opts) {
+          labelPick = '<select id="label-pick" aria-label="Apply or remove a label"><option value="">Labels…</option>' + opts + "</select>";
+        }
+      } catch {}
+      const isDraft = inbound.direction === "draft";
+      const trashed = inbound.folder === "trash";
+      const starred = inbound.starred ? 1 : 0;
+
+      const actions = isDraft
+        ? '<button type="button" class="btn small" data-open-draft="' + inbound.id + '">Continue draft</button>' +
+          '<button type="button" class="btn ghost small" data-draft-delete="' + inbound.id + '">Delete draft</button>'
+        : '<button type="button" class="star-btn' + (starred ? " on" : "") + '" data-thread="' + inbound.id + '" data-star="' + (starred ? 0 : 1) + '">' + ICON_STAR + "</button>" +
+          (trashed
+            ? '<button type="button" class="btn small" data-flag="inbox" data-thread="' + inbound.id + '">Restore to inbox</button>' +
+              '<button type="button" class="btn ghost small" data-flag="purge" data-thread="' + inbound.id + '">Delete forever</button>'
+            : '<button type="button" class="btn ghost small" data-flag="archive" data-thread="' + inbound.id + '">Archive</button>' +
+              '<button type="button" class="btn ghost small" data-flag="spam" data-thread="' + inbound.id + '">Spam</button>' +
+              '<button type="button" class="btn ghost small" data-flag="trash" data-thread="' + inbound.id + '">Trash</button>') + labelPick;
 
       content =
-        '<div class="page-head"><h1>' + escapeHtml(inbound.subject || "(no subject)") + "</h1>" +
-        '<p class="sub">Thread with ' + sender + " · to " + mailbox + "</p></div>" +
-        '<p class="muted"><a href="/inbox' + tokenParam + '">&larr; Back to the ' + view + "</a></p>" +
+        '<div class="open-head">' +
+        '<div class="open-head-row">' +
+        '<a class="btn ghost small" href="/inbox' + tokenParam + '">&larr; Inbox</a>' +
+        actions +
+        "</div>" +
+        "<h1>" + escapeHtml(inbound.subject || "(no subject)") + "</h1>" +
+        '<p class="sub">' + (isDraft
+          ? "Draft"
+          : "Thread with " + sender + " · to " + mailbox) + "</p></div>" +
         '<div class="thread-msgs">' + msgHtml + "</div>" +
-        (inbound.trashed
-          ? '<div class="card reply-card"><p class="muted">This thread is in the trash — replying is disabled.</p>' +
-            '<div class="reply-foot">' +
-            '<button type="button" id="thread-restore" class="btn small">Restore to inbox</button>' +
-            '<button type="button" id="thread-purge" class="btn ghost small">Delete forever</button>' +
-            "</div>" +
-            '<div class="status" id="reply-status"></div></div>'
-          : '<div class="card reply-card">' +
+        (!isDraft && !trashed
+          ? '<div class="card reply-card">' +
         "<h2>Reply</h2>" +
         '<p class="muted">From <strong>' + mailbox + "</strong> — replying to <span id=\"reply-target\">the latest message</span>. The signature is added automatically.</p>" +
         '<form id="reply-form">' +
@@ -4401,124 +4924,658 @@ async function renderInboxPage(env, token, showLogout, threadParam, box) {
         '<textarea id="reply-body" rows="6" placeholder="Your reply…" required></textarea>' +
         '<div class="reply-foot">' +
         '<button type="submit" class="btn">Send reply</button>' +
-        '<button type="button" id="thread-delete" class="btn ghost small">Move to trash</button>' +
         "</div>" +
         '<div class="status" id="reply-status"></div>' +
-        "</form></div>") +
+        "</form></div>"
+          : "") +
         "<script>(function () {" +
-        "var thread = " + JSON.stringify(inbound.id) + ";" +
-        "var token = " + JSON.stringify(token) + ";" +
-        "function post(url, payload) { return fetch(url + (token ? '?token=' + encodeURIComponent(token) : ''), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).then(function (r) { return r.json(); }); }" +
-        "function setStatus(el, msg, kind) { el.textContent = msg; el.className = 'status ' + (kind || ''); }" +
-        "var form = document.getElementById('reply-form');" +
-        "var status = document.getElementById('reply-status');" +
-        "form.addEventListener('submit', function (e) {" +
+        'var thread = ' + JSON.stringify(inbound.id) + ";" +
+        'var token = ' + JSON.stringify(token) + ";" +
+        'function post(url, payload) { return fetch(url + (token ? \'?token=\' + encodeURIComponent(token) : \'\'), { method: \'POST\', headers: { \'Content-Type\': \'application/json\' }, body: JSON.stringify(payload) }).then(function (r) { return r.json(); }); }' +
+        'function setStatus(el, msg, kind) { el.textContent = msg; el.className = \'status \' + (kind || \'\'); }' +
+        'var form = document.getElementById("reply-form");' +
+        'var status = document.getElementById("reply-status");' +
+        'if (form) form.addEventListener("submit", function (e) {' +
         "e.preventDefault();" +
-        "var name = document.getElementById('reply-name').value;" +
-        "var body = document.getElementById('reply-body').value;" +
-        "if (!body.trim()) { setStatus(status, 'Write a reply first.', 'error'); return; }" +
-        "var btn = form.querySelector('button[type=submit]'); btn.disabled = true;" +
+        'var name = document.getElementById("reply-name").value;' +
+        'var body = document.getElementById("reply-body").value;' +
+        'if (!body.trim()) { setStatus(status, \'Write a reply first.\', \'error\'); return; }' +
+        'var btn = form.querySelector("button[type=submit]"); btn.disabled = true;' +
         "post('/inbox/reply', { thread: thread, name: name, body: body, reply_to: (window.replyTarget && window.replyTarget.mid) || '' }).then(function (d) {" +
         "if (d && d.success) { setStatus(status, 'Reply sent — it is in the thread below. Reloading…', 'ok'); setTimeout(function () { location.reload(); }, 900); }" +
-        "else { setStatus(status, (d && d.error) || 'Could not send the reply.', 'error'); btn.disabled = false; }" +
-        "}).catch(function (err) { setStatus(status, 'Network error: ' + err, 'error'); btn.disabled = false; });" +
+        'else { setStatus(status, (d && d.error) || \'Could not send the reply.\', \'error\'); btn.disabled = false; }' +
+        '}).catch(function (err) { setStatus(status, \'Network error: \' + err, \'error\'); btn.disabled = false; });' +
         "});" +
-        "var del = document.getElementById('thread-delete');" +
-        "if (del) del.addEventListener('click', function () {" +
-        "if (!window.confirm('Move the whole thread to the trash?')) return;" +
-        "del.disabled = true;" +
-        "post('/inbox/remove', { thread: thread }).then(function () {" +
-        "window.location.href = '/inbox' + (token ? '?token=' + encodeURIComponent(token) : ''); });" +
+        'document.querySelectorAll("[data-flag]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        "b.disabled = true;" +
+        "post('/inbox/flag', { thread: thread, action: b.getAttribute('data-flag') }).then(function (d) {" +
+        "if (d && d.success) { window.location.href = '/inbox' + (token ? '?token=' + encodeURIComponent(token) : ''); }" +
+        'else { setStatus(status, (d && d.error) || \'Could not do that.\', \'error\'); b.disabled = false; }' +
+        "}); }); });" +
+        'document.querySelectorAll(".star-btn").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        "post('/inbox/flag', { thread: thread, action: b.getAttribute('data-star') === '1' ? 'star' : 'unstar' }).then(function () {" +
+        "b.classList.toggle('on'); b.setAttribute('data-star', b.getAttribute('data-star') === '1' ? '0' : '1');" +
+        "}); }); });" +
+        'document.querySelectorAll("[data-draft-delete]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        "if (!window.confirm('Delete this draft?')) return;" +
+        "post('/inbox/draft/delete', { id: b.getAttribute('data-draft-delete') }).then(function () { window.location.href = '/inbox?box=drafts' + (token ? '&token=' + encodeURIComponent(token) : ''); });" +
+        "}); });" +
+        'var pick = document.getElementById("label-pick");' +
+        "if (pick) pick.addEventListener(\"change\", function () {" +
+        "if (!pick.value) return;" +
+        "var opt = pick.options[pick.selectedIndex];" +
+        "post(\"/inbox/flag\", { thread: thread, action: opt.getAttribute(\"data-has\") ? \"unlabel\" : \"label\", label: pick.value }).then(function () { location.reload(); });" +
         "});" +
-        "var rst = document.getElementById('thread-restore');" +
-        "if (rst) rst.addEventListener('click', function () {" +
-        "rst.disabled = true;" +
-        "post('/inbox/restore', { thread: thread }).then(function () {" +
-        "window.location.href = '/inbox' + (token ? '?token=' + encodeURIComponent(token) : ''); });" +
-        "});" +
-        "var prg = document.getElementById('thread-purge');" +
-        "if (prg) prg.addEventListener('click', function () {" +
-        "if (!window.confirm('Delete this thread forever? This cannot be undone.')) return;" +
-        "prg.disabled = true;" +
-        "post('/inbox/purge', { thread: thread }).then(function () {" +
-        "window.location.href = '/inbox?box=trash' + (token ? '&token=' + encodeURIComponent(token) : ''); });" +
-        "});" +
-        "document.querySelectorAll('.msg-reply-btn').forEach(function (b) {" +
+        'document.querySelectorAll(".msg-reply-btn").forEach(function (b) {' +
         "b.addEventListener('click', function () {" +
         "window.replyTarget = { mid: b.getAttribute('data-mid'), who: b.getAttribute('data-who') };" +
-        "var t = document.getElementById('reply-target');" +
+        'var t = document.getElementById("reply-target");' +
         "if (t) t.textContent = window.replyTarget.who + ' — that exact message';" +
-        "var ta = document.getElementById('reply-body');" +
+        'var ta = document.getElementById("reply-body");' +
         "if (ta) { ta.focus(); ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); }" +
         "});" +
         "});" +
         "})();</scr" + "ipt>";
     }
   } else {
-    const trashFilter = view === "trash" ? "1" : "0";
+    // ----- list views -----
+    const boxNames = {
+      inbox: "Inbox", starred: "Starred", drafts: "Drafts",
+      archive: "Archive", spam: "Spam", trash: "Trash",
+    };
+    const where = view === "inbox"
+      ? "i.direction = 'in' AND i.folder = 'inbox'"
+      : view === "starred"
+        ? "i.starred = 1 AND i.folder <> 'trash' AND i.direction <> 'draft'"
+        : view === "drafts"
+          ? "i.direction = 'draft'"
+          : view === "archive" || view === "spam" || view === "trash"
+            ? "i.direction = 'in' AND i.folder = '" + view + "'"
+            : view.indexOf("folder:") === 0
+              ? "i.direction = 'in' AND i.folder = '" + parseInt(view.slice(7), 10) + "'"
+              : view.indexOf("label:") === 0
+                ? "i.direction = 'in' AND i.labels LIKE '%," + parseInt(view.slice(6), 10) + ",%'"
+                : "i.direction = 'in' AND i.folder = 'inbox'";
     const unread = await env.DB.prepare(
-      "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND read = 0 AND trashed = 0"
+      "SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND folder = 'inbox' AND read = 0"
     ).first();
-    const unreadCount = (unread && Number(unread.c)) || 0;
-    const trashQ = await env.DB.prepare(
-      "SELECT COUNT(DISTINCT COALESCE(thread_root, id))::int AS c FROM inbox WHERE trashed = 1"
-    ).first();
-    const trashCount = (trashQ && Number(trashQ.c)) || 0;
     const threads = await env.DB.prepare(
-      "SELECT i.id, i.from_address, i.from_name, i.to_address, i.subject, i.body, i.read, i.trashed, i.created_at, " +
+      "SELECT i.id, i.direction, i.from_address, i.from_name, i.to_address, i.subject, i.body, i.read, i.starred, i.folder, i.created_at, " +
       "(SELECT COUNT(*)::int FROM inbox r WHERE r.thread_root = COALESCE(i.thread_root, i.id) AND r.direction = 'reply') AS reply_count, " +
       "(SELECT MAX(created_at) FROM inbox m WHERE m.thread_root = COALESCE(i.thread_root, i.id)) AS last_at " +
-      "FROM inbox i WHERE i.direction = 'in' AND i.trashed = " + trashFilter + " " +
+      "FROM inbox i WHERE " + where + " " +
       "ORDER BY last_at DESC NULLS LAST, i.id DESC LIMIT 100"
     ).all();
     const rows = (threads.results || []).map(function (t) {
       const snippet = String(t.body || "").replace(/\s+/g, " ").slice(0, 110);
-      const unreadDot = t.read ? "" : '<span class="unread-pill">unread</span>';
-      return (
-        '<a class="thread-row' + (t.read ? "" : " thread-unread") + '" href="/inbox?thread=' + t.id + tokenParam + '">' +
-        '<div class="thread-top"><strong>' + escapeHtml(t.from_name || t.from_address) + "</strong>" +
-        '<span class="muted">&lt;' + escapeHtml(t.from_address) + "&gt;</span>" +
+      const unreadDot = t.read || t.direction === "draft" ? "" : '<span class="unread-pill">unread</span>';
+      const sender = t.direction === "draft"
+        ? escapeHtml(t.to_address || "(no recipient yet)")
+        : escapeHtml(t.from_name || t.from_address);
+      const opener = t.direction === "draft"
+        ? '<a class="thread-row" href="#" data-open-draft="' + t.id + '">'
+        : '<a class="thread-row' + (t.read ? "" : " thread-unread") + '" href="/inbox?thread=' + t.id + tokenParam + '">';
+      return opener +
+        '<div class="thread-top"><span class="row-star' + (t.starred ? " on" : "") + '" data-thread="' + t.id + '" data-star="' + (t.starred ? 0 : 1) + '">' + ICON_STAR + "</span>" +
+        "<strong>" + sender + "</strong>" +
         '<span class="thread-when">' + fmtTime(t.last_at || t.created_at) + "</span></div>" +
         '<div class="thread-subject">' + escapeHtml(t.subject || "(no subject)") + " " + unreadDot + "</div>" +
         (snippet ? '<div class="muted thread-snippet">' + escapeHtml(snippet) + "…</div>" : "") +
-        '<div class="muted thread-meta">to ' + escapeHtml(t.to_address) +
+        '<div class="muted thread-meta">' + (t.direction === "draft" ? "draft" : "to " + escapeHtml(t.to_address)) +
         (t.reply_count ? " · " + t.reply_count + (t.reply_count === 1 ? " reply" : " replies") : "") + "</div>" +
-        "</a>"
-      );
+        "</a>";
     }).join("");
 
-    const tab = (label, href, active, badge) =>
-      '<a class="inbox-tab' + (active ? " active" : "") + '" href="' + href + '">' + label +
-      (badge ? '<span class="tab-count">' + badge + "</span>" : "") + "</a>";
-    const tabs =
-      tab("Inbox", "/inbox" + tokenParam, view === "inbox", unreadCount || "") +
-      tab("Trash", "/inbox?box=trash" + (token ? "&token=" + encodeURIComponent(token) : ""), view === "trash", trashCount || "");
-    const exportBtn =
-      '<a class="btn ghost small inbox-export" href="/inbox/export' + (token ? "?token=" + encodeURIComponent(token) : "") + '">Export CSV</a>';
+    const tabs = ["inbox", "starred", "drafts", "archive", "spam", "trash"].map(function (b) {
+      const active = view === b;
+      return '<a class="inbox-tab' + (active ? " active" : "") + '" href="/inbox?box=' + b +
+        (token ? "&token=" + encodeURIComponent(token) : "") + '">' + (boxNames[b] || b) + "</a>";
+    }).join("");
 
     content =
-      '<div class="inbox-tabs">' + tabs +
-      '<span class="inbox-tabs-space"></span>' + exportBtn + "</div>" +
-      '<p class="sub inbox-sub">Incoming mail for your domains, delivered by Cloudflare Email Routing. ' +
-      "Replies stay in the same thread, signatures included.</p>" +
+      '<div class="inbox-tabs">' + tabs + "</div>" +
+      '<p class="sub inbox-sub">' + (view === "drafts"
+        ? "Drafts are kept here — open one to continue writing, send it, or delete it."
+        : "Receiving is powered by Cloudflare Email Routing. Replies stay in the same thread, signatures included.") + "</p>" +
       '<div class="card inbox-list">' +
       (rows || (view === "trash"
         ? '<div class="inbox-empty"><p class="muted">The trash is empty.</p></div>'
-        : '<div class="inbox-empty">' +
-          '<p class="muted">Nothing here yet. Turn on Email Routing for your domain ' +
-          "(Cloudflare dashboard → Email → Email Routing → enable, then point the " +
-          "catch-all rule at this Worker) and mail to any address at your domains " +
-          "lands right here.</p></div>")) +
+        : view === "drafts"
+          ? '<div class="inbox-empty"><p class="muted">No drafts. Use New message and pick Save draft.</p></div>'
+          : view === "starred"
+            ? '<div class="inbox-empty"><p class="muted">Nothing starred yet — tap the star on any conversation.</p></div>'
+            : '<div class="inbox-empty">' +
+              '<p class="muted">' + (view === "inbox"
+                ? "Nothing here yet. Turn on Email Routing for your domain " +
+                  "(Cloudflare dashboard → Email → Email Routing → enable, then point the " +
+                  "catch-all rule at this Worker) and mail to any address at your domains " +
+                  "lands right here."
+                : "Nothing in " + (boxNames[view] || view) + ".") + "</p></div>")) +
       "</div>";
   }
 
-  const domains = await getDomains(env);
+  const sideNav = await buildMailboxNav(env, token, threadId && !isNaN(threadId)
+    ? "inbox" : view);
+  const prefs = await getUiPrefs(env);
+  const timeScript = (prefs.timezone || prefs.timeFormat === "12h")
+    ? "<scr" + "ipt>(function () {" +
+      'var TZ = ' + JSON.stringify(prefs.timezone || "UTC") + ";" +
+      "var H12 = " + (prefs.timeFormat === "12h" ? "true" : "false") + ";" +
+      'document.querySelectorAll("[data-utc]").forEach(function (el) {' +
+      'var d = new Date(el.getAttribute("data-utc"));' +
+      "if (isNaN(d.getTime())) return;" +
+      "try {" +
+      'el.textContent = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: H12 }).format(d);' +
+      "el.removeAttribute(\"data-utc\");" +
+      "} catch (e) {}" +
+      "});" +
+      "})();</scr" + "ipt>"
+    : "";
   return new Response(
     renderShell({
-      title: "Inbox — Outbox",
-      active: "inbox",
+      title: "Mailbox — Outbox",
+      active: view,
+      mailboxMode: true,
+      sideNav: sideNav,
+      uiTheme: prefs.theme,
+      uiAccent: prefs.accent,
       token: token,
-      domains: domains,
+      domains: [],
+      showLogout: showLogout,
+      content: content,
+      extraCss: extraCss,
+      script: timeScript,
+    }),
+    { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+  );
+}
+
+
+// The composer fragment loaded into the New message overlay. Carries its
+// own tiny script: it posts the same /send endpoint the full composer
+// uses (multipart), can save the message as a draft, and refreshes the
+// mailbox when done.
+function renderComposerModal(token, firstDomain, draft) {
+  const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
+  const domainJson = JSON.stringify(firstDomain || "").replace(/</g, "\\u003c");
+  const draftJson = JSON.stringify(draft ? {
+    id: draft.id,
+    to: draft.to_address || "",
+    subject: draft.subject || "",
+    body: draft.body || "",
+  } : null).replace(/</g, "\\u003c");
+  return `
+<div class="composer-head">
+  <strong>${draft ? "Edit draft" : "New message"}</strong>
+  <button type="button" class="btn ghost small" data-close-composer aria-label="Close">✕</button>
+</div>
+<div class="composer-body">
+  ${firstDomain ? "" : '<div class="warn">No sending domain yet — add one under Settings → Domain names before sending.</div>'}
+  <form id="composer-form">
+    <input name="to" type="text" placeholder="To — name@example.com (comma-separate for multiple)" autocomplete="off" required>
+    <input name="subject" type="text" placeholder="Subject" autocomplete="off" required>
+    <textarea name="text" rows="9" placeholder="Write your message…"></textarea>
+    <input type="file" class="composer-files" multiple aria-label="Attachments">
+    <div class="composer-hint">Any file type accepted — up to 10 files, 10 MB each, 25 MB total. Blocked types travel as a zip.</div>
+    <div class="composer-foot">
+      <button type="button" class="btn ghost small" id="composer-save-draft">Save draft</button>
+      <span class="composer-space"></span>
+      <span class="status" id="composer-status"></span>
+      <button type="submit" class="btn">Send</button>
+    </div>
+  </form>
+</div>
+<script>
+(function () {
+  var TOKEN = ${tokenJson};
+  var DOMAIN = ${domainJson};
+  var DRAFT = ${draftJson};
+  var form = document.getElementById("composer-form");
+  var status = document.getElementById("composer-status");
+  function setStatus(msg, kind) { status.textContent = msg; status.className = "status " + (kind || ""); }
+  function withToken(url) { return url + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : ""); }
+  if (DRAFT) {
+    form.to.value = DRAFT.to;
+    form.subject.value = DRAFT.subject;
+    form.text.value = DRAFT.body;
+  }
+  function collectFiles() {
+    var input = form.querySelector(".composer-files");
+    var files = Array.prototype.slice.call(input.files || []);
+    var total = 0, bad = null;
+    for (var i = 0; i < files.length; i++) {
+      total += files[i].size;
+      if (files[i].size > 10485760) bad = files[i].name;
+    }
+    if (bad) return { error: '"' + bad + '" is over the 10 MB per-file cap.' };
+    if (files.length > 10) return { error: "Up to 10 files per message." };
+    if (total > 26214400) return { error: "Attachments are capped at 25 MB per message." };
+    return { files: files };
+  }
+  function postSend(fd) {
+    return fetch(withToken("/send"), { method: "POST", body: fd })
+      .then(function (r) { return r.json(); });
+  }
+  function deleteDraft() {
+    if (!DRAFT) return Promise.resolve();
+    return fetch(withToken("/inbox/draft/delete"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: DRAFT.id })
+    }).catch(function () {});
+  }
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var cf = collectFiles();
+    if (cf.error) { setStatus(cf.error, "error"); return; }
+    if (!DOMAIN) { setStatus("Add a sending domain first (Settings → Domain names).", "error"); return; }
+    var fd = new FormData();
+    fd.append("to", form.to.value);
+    fd.append("subject", form.subject.value);
+    fd.append("text", form.text.value);
+    fd.append("from_local", "noreply");
+    fd.append("from_domain", DOMAIN);
+    for (var i = 0; i < cf.files.length; i++) fd.append("attachments", cf.files[i], cf.files[i].name);
+    var btn = form.querySelector("button[type=submit]");
+    btn.disabled = true;
+    setStatus("Sending…", "");
+    postSend(fd).then(function (d) {
+      if (d && d.success) {
+        setStatus("Sent — delivered via Resend.", "ok");
+        deleteDraft().then(function () { setTimeout(function () { window.closeComposer(); window.location.reload(); }, 700); });
+      } else {
+        setStatus((d && d.error) || "Could not send the message.", "error");
+        btn.disabled = false;
+      }
+    }).catch(function (err) {
+      setStatus("Network error: " + err, "error");
+      btn.disabled = false;
+    });
+  });
+  document.getElementById("composer-save-draft").addEventListener("click", function () {
+    var btn = this;
+    btn.disabled = true;
+    setStatus("Saving…", "");
+    fetch(withToken("/inbox/draft"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: DRAFT ? DRAFT.id : null,
+        to: form.to.value,
+        subject: form.subject.value,
+        body: form.text.value
+      })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.success) {
+        DRAFT = { id: d.id, to: form.to.value, subject: form.subject.value, body: form.text.value };
+        setStatus("Draft saved — find it in the Drafts folder.", "ok");
+      } else {
+        setStatus((d && d.error) || "Could not save the draft.", "error");
+      }
+      btn.disabled = false;
+    }).catch(function (err) {
+      setStatus("Network error: " + err, "error");
+      btn.disabled = false;
+    });
+  });
+})();
+</scr` + `ipt>`;
+}
+
+// The Proton-style folder navigation shared by every mailbox-era page:
+// built-ins first, then the user's custom folders and labels. Counts are
+// best-effort — a database hiccup renders the links without numbers.
+async function buildMailboxNav(env, token, active) {
+  const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
+  const navLink = function (href, key, label, icon, badge, color) {
+    const isActive = active === key;
+    const dot = color
+      ? '<span class="folder-dot" style="background:' + escapeHtml(color) + '"></span>'
+      : "";
+    return (
+      '<a class="nav-link' + (isActive ? " active" : "") + '" href="' + href + '"' +
+      (isActive ? ' aria-current="page"' : "") + ">" +
+      (color ? dot : icon) + "<span>" + label + "</span>" +
+      (badge ? '<span class="nav-badge">' + badge + "</span>" : "") +
+      "</a>"
+    );
+  };
+  const section = (label) => '<div class="nav-section">' + label + "</div>";
+
+  let unread = 0;
+  let drafts = 0;
+  let customRows = [];
+  let dbOk = false;
+  if (env.DB) {
+    try {
+      await ensureSchema(env);
+      const res = await env.DB.batch([
+        env.DB.prepare("SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'in' AND folder = 'inbox' AND read = 0"),
+        env.DB.prepare("SELECT COUNT(*)::int AS c FROM inbox WHERE direction = 'draft'"),
+        env.DB.prepare("SELECT * FROM labels ORDER BY kind DESC, name ASC"),
+      ]);
+      dbOk = true;
+      unread = Number((res[0].results[0] && res[0].results[0].c) || 0);
+      drafts = Number((res[1].results[0] && res[1].results[0].c) || 0);
+      customRows = res[2].results || [];
+    } catch {
+      customRows = [];
+    }
+  }
+
+  let nav =
+    navLink("/inbox" + tokenParam, "inbox", "Inbox", ICON_INBOX, unread || "") +
+    navLink("/inbox?box=starred" + tokenParam.replace("?", "&"), "starred", "Starred", ICON_STAR) +
+    navLink("/inbox?box=drafts" + tokenParam.replace("?", "&"), "drafts", "Drafts", ICON_DRAFTS, drafts || "") +
+    navLink("/sent" + tokenParam, "sent", "Sent", ICON_SENT) +
+    navLink("/inbox?box=archive" + tokenParam.replace("?", "&"), "archive", "Archive", ICON_ARCHIVE) +
+    navLink("/inbox?box=spam" + tokenParam.replace("?", "&"), "spam", "Spam", ICON_SPAM) +
+    navLink("/inbox?box=trash" + tokenParam.replace("?", "&"), "trash", "Trash", ICON_TRASH);
+
+  if (dbOk) {
+    const folders = customRows.filter(function (r) { return r.kind === "folder"; });
+    const labels = customRows.filter(function (r) { return r.kind === "label"; });
+    if (folders.length) {
+      nav += section("Folders");
+      nav += folders.map(function (f) {
+        return navLink("/inbox?folder=" + f.id + tokenParam.replace("?", "&"), "folder:" + f.id,
+          f.name, null, "", f.color);
+      }).join("");
+    }
+    if (labels.length) {
+      nav += section("Labels");
+      nav += labels.map(function (l) {
+        return navLink("/inbox?label=" + l.id + tokenParam.replace("?", "&"), "label:" + l.id,
+          l.name, null, "", l.color);
+      }).join("");
+    }
+  }
+  nav += section("More");
+  nav += navLink("/automation" + tokenParam, "automation", "Automation", ICON_AUTOMATION);
+  return nav;
+}
+
+// The shared composer overlay: every page can call openComposer() — the
+// fragment is fetched from /compose/modal, dropped into a fixed overlay,
+// and removed on close. Drafts pass ?draft=<id> for prefill.
+function composerOverlayHtml() {
+  return '<div class="composer-overlay" id="composer-overlay" hidden></div>';
+}
+
+// Appearance preferences (Settings → Appearance): the theme mode and the
+// accent palette, stored in settings and applied server-side on render.
+const ACCENT_PALETTES = {
+  purple: ["#6d4aff", "#5b3be0", "#efeaff", "rgba(109, 74, 255, 0.24)"],
+  indigo: ["#4f46e5", "#4338ca", "#eef1fe", "rgba(79, 70, 229, 0.22)"],
+  teal: ["#0d9488", "#0f766e", "#e6f5f3", "rgba(13, 148, 136, 0.22)"],
+  rose: ["#e11d48", "#be123c", "#ffe9ee", "rgba(225, 29, 72, 0.22)"],
+};
+
+async function getUiPrefs(env) {
+  let theme = "system";
+  let accent = "purple";
+  let timeFormat = "24h";
+  let timezone = "";
+  if (env.DB) {
+    try {
+      const r = await env.DB.prepare(
+        "SELECT key, value FROM settings WHERE key IN ('ui_theme', 'ui_accent', 'time_format', 'display_timezone')"
+      ).all();
+      (r.results || []).forEach(function (row) {
+        if (row.key === "ui_theme" && ["system", "light", "dark"].includes(row.value)) theme = row.value;
+        if (row.key === "ui_accent" && ACCENT_PALETTES[row.value]) accent = row.value;
+        if (row.key === "time_format" && ["24h", "12h"].includes(row.value)) timeFormat = row.value;
+        if (row.key === "display_timezone") timezone = String(row.value || "").slice(0, 60);
+      });
+    } catch {}
+  }
+  return { theme: theme, accent: accent, timeFormat: timeFormat, timezone: timezone };
+}
+
+function accentOverrideCss(name) {
+  const c = ACCENT_PALETTES[name];
+  if (!c) return "";
+  return (
+    ":root { --accent: " + c[0] + "; --accent-hover: " + c[1] + "; --accent-soft: " + c[2] +
+    "; --focus: " + c[0] + "; --ring: " + c[3] + "; --chart-bar: var(--accent); } " +
+    'html[data-theme="dark"] { --accent: ' + c[0] + "; --accent-hover: " + c[1] +
+    "; --accent-soft: " + c[2] + "; --focus: " + c[0] + "; }"
+  );
+}
+
+function htmlThemeAttr(theme) {
+  return theme === "dark" ? ' data-theme="dark"' : theme === "light" ? ' data-theme="light"' : "";
+}
+
+// The Settings hub (0.16.0): Appearance, Language & time, Domain names,
+// Folders & labels — Proton-style sections with a section list on the
+// left. Domain management moved here from its old page; Usage stays a
+// standalone dashboard linked from the section list.
+const SETTINGS_CSS = `
+  .settings-grid { display: flex; gap: 20px; align-items: flex-start; }
+  .settings-nav { flex: none; width: 190px; display: flex; flex-direction: column; gap: 4px; }
+  .set-nav-link { padding: 9px 13px; border-radius: 9px; color: var(--fg); text-decoration: none; font-size: 13.5px; font-weight: 500; }
+  .set-nav-link:hover { background: var(--hover); }
+  .set-nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .set-pane { flex: 1; min-width: 0; }
+  .set-pane h2 { margin: 0 0 6px; font-size: 18px; letter-spacing: -0.01em; }
+  .set-label { display: block; font-size: 12.5px; font-weight: 600; margin: 18px 0 6px; }
+  .seg { display: flex; gap: 6px; flex-wrap: wrap; }
+  .seg-btn {
+    padding: 8px 16px;
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    background: var(--ghost-bg);
+    color: var(--fg);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+  .seg-btn:hover { background: var(--hover); }
+  .seg-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .seg-btn .dot { width: 11px; height: 11px; border-radius: 50%; }
+  .set-list { margin: 10px 0; }
+  .set-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border); }
+  .set-row:last-child { border-bottom: 0; }
+  .set-row .btn { margin-left: auto; }
+  .set-date { margin-left: auto; font-size: 12px; }
+  .set-row .set-date + .btn { margin-left: 10px; }
+  .set-form { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
+  .set-form input[type=text] { flex: 1 1 180px; width: auto; }
+  .set-form select { width: auto; flex: none; }
+  .settings-flash { margin-bottom: 14px; }
+  @media (max-width: 720px) {
+    .settings-grid { flex-direction: column; }
+    .settings-nav { width: 100%; flex-direction: row; flex-wrap: wrap; }
+  }
+`;
+
+async function renderSettingsPage(env, token, showLogout, section, flash) {
+  await ensureSchema(env);
+  const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
+  const prefs = await getUiPrefs(env);
+  const known = ["appearance", "time", "domains", "labels"].includes(section) ? section : "appearance";
+  let content = "";
+  let pane = "";
+  let extraCss = SETTINGS_CSS;
+
+  if (known === "appearance") {
+    pane =
+      '<h2>Appearance</h2>' +
+      '<label class="set-label">Theme</label>' +
+      '<div class="seg" role="radiogroup" aria-label="Theme">' +
+      ["system", "light", "dark"].map(function (t) {
+        return '<button type="button" class="seg-btn' + (prefs.theme === t ? " active" : "") +
+          '" data-appearance="theme" data-value="' + t + '">' +
+          t.charAt(0).toUpperCase() + t.slice(1) + "</button>";
+      }).join("") + "</div>" +
+      '<label class="set-label">Accent</label>' +
+      '<div class="seg" role="radiogroup" aria-label="Accent color">' +
+      ["purple", "indigo", "teal", "rose"].map(function (a) {
+        return '<button type="button" class="seg-btn swatch' + (prefs.accent === a ? " active" : "") +
+          '" data-appearance="accent" data-value="' + a + '"><span class="dot" style="background:' +
+          ACCENT_PALETTES[a][0] + '"></span>' + a.charAt(0).toUpperCase() + a.slice(1) + "</button>";
+      }).join("") + "</div>" +
+      '<p class="muted">Changes apply immediately and are saved to your account.</p>' +
+      '<div class="status" id="appearance-status"></div>';
+  } else if (known === "time") {
+    pane =
+      "<h2>Language &amp; time</h2>" +
+      '<p class="muted">The interface language is English right now; more translations may follow.</p>' +
+      '<label class="set-label">Time format</label>' +
+      '<div class="seg" role="radiogroup" aria-label="Time format">' +
+      ["24h", "12h"].map(function (t) {
+        return '<button type="button" class="seg-btn' + (prefs.timeFormat === t ? " active" : "") +
+          '" data-prefs="time_format" data-value="' + t + '">' + (t === "24h" ? "24-hour" : "12-hour") + "</button>";
+      }).join("") + "</div>" +
+      '<label class="set-label">Display timezone</label>' +
+      '<select id="tz-select">' +
+      ["", "UTC", "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "Asia/Singapore", "Asia/Kolkata", "Asia/Dubai",
+       "Europe/London", "Europe/Paris", "Europe/Berlin", "Europe/Moscow", "America/New_York", "America/Chicago",
+       "America/Los_Angeles", "America/Sao_Paulo", "Australia/Sydney", "Pacific/Auckland"].map(function (tz) {
+        return '<option value="' + tz + '"' + (prefs.timezone === tz ? " selected" : "") + ">" +
+          (tz === "" ? "UTC (no conversion)" : tz) + "</option>";
+      }).join("") + "</select>" +
+      '<p class="muted">Mailbox and history timestamps convert in your browser; the archive itself stays in UTC.</p>' +
+      '<div class="status" id="time-status"></div>';
+  } else if (known === "domains") {
+    let rows = [];
+    try {
+      const r = await env.DB.prepare(
+        "SELECT d.domain, d.created_at, s.value AS is_default FROM domains d " +
+        "LEFT JOIN settings s ON s.key = 'default_domain' AND s.value = d.domain " +
+        "ORDER BY CASE WHEN s.value IS NOT NULL THEN 0 ELSE 1 END, d.id ASC"
+      ).all();
+      rows = r.results || [];
+    } catch {}
+    const list = rows.map(function (d) {
+      return '<div class="set-row"><strong>' + escapeHtml(d.domain) + "</strong>" +
+        (d.is_default ? '<span class="unread-pill">default</span>' : "") +
+        '<span class="muted set-date">added ' + escapeHtml(String(d.created_at || "").slice(0, 10)) + "</span></div>";
+    }).join("");
+    pane =
+      "<h2>Domain names</h2>" +
+      '<p class="muted">Sending (and, with Email Routing, receiving) happens at these domains. ' +
+      "Each one must be verified in Resend before mail delivers.</p>" +
+      '<div class="set-list">' + (list || '<p class="muted">No domains yet — add your first one below.</p>') + "</div>" +
+      '<form id="domain-add-form" class="set-form">' +
+      '<input id="new-domain" type="text" placeholder="your-domain.com" required>' +
+      '<button type="submit" class="btn">Add domain</button>' +
+      "</form>" +
+      '<div class="status" id="domain-status"></div>';
+  } else {
+    let rows = [];
+    try {
+      const r = await env.DB.prepare("SELECT * FROM labels ORDER BY kind DESC, name ASC").all();
+      rows = r.results || [];
+    } catch {}
+    const item = function (l) {
+      return '<div class="set-row"><span class="folder-dot" style="background:' + escapeHtml(l.color) + '"></span>' +
+        "<strong>" + escapeHtml(l.name) + "</strong>" +
+        '<span class="muted">' + (l.kind === "folder" ? "folder" : "label") + "</span>" +
+        '<button type="button" class="btn ghost small" data-label-remove="' + l.id + '" data-name="' +
+        escapeHtml(l.name) + '">Delete</button></div>';
+    };
+    pane =
+      "<h2>Folders &amp; labels</h2>" +
+      '<p class="muted">Folders sort mail out of the inbox; labels tag it without moving anything. ' +
+      "They appear in the sidebar once created.</p>" +
+      '<div class="set-list">' + (rows.map(item).join("") || '<p class="muted">No custom folders or labels yet.</p>') + "</div>" +
+      '<form id="label-add-form" class="set-form">' +
+      '<input id="label-name" type="text" placeholder="Name" required>' +
+      '<select id="label-kind"><option value="folder">Folder</option><option value="label">Label</option></select>' +
+      '<select id="label-color">' +
+      ["#6d4aff", "#e11d48", "#0d9488", "#f59e0b", "#3b82f6", "#8b5cf6"].map(function (c) {
+        return '<option value="' + c + '">#' + c + "</option>";
+      }).join("") + "</select>" +
+      '<button type="submit" class="btn">Create</button>' +
+      "</form>" +
+      '<div class="status" id="label-status"></div>';
+  }
+
+  const sideNav = await buildMailboxNav(env, token, "settings");
+  const sectionLink = (key, label) =>
+    '<a class="set-nav-link' + (known === key ? " active" : "") + '" href="/settings?s=' + key + tokenParam.replace("?", "&") + '">' + escapeHtml(label) + "</a>";
+  const flashHtml = flash
+    ? '<div class="status ok settings-flash">' + escapeHtml(flash) + "</div>"
+    : "";
+
+  content =
+    flashHtml +
+    '<div class="settings-grid">' +
+    '<aside class="settings-nav">' +
+    sectionLink("appearance", "Appearance") +
+    sectionLink("time", "Language & time") +
+    sectionLink("domains", "Domain names") +
+    sectionLink("labels", "Folders & labels") +
+    '<a class="set-nav-link" href="/usage' + tokenParam + '">Dashboard ↗</a>' +
+    "</aside>" +
+    '<div class="card set-pane">' + pane + "</div>" +
+    "</div>" +
+    "<script>(function () {" +
+    'var token = ' + JSON.stringify(token) + ";" +
+    'function post(url, payload) { return fetch(url + (token ? "?token=" + encodeURIComponent(token) : ""), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }).then(function (r) { return r.json(); }); }' +
+    'function status(el, msg, kind) { el.textContent = msg; el.className = "status " + (kind || ""); }' +
+    'document.querySelectorAll("[data-appearance]").forEach(function (b) {' +
+    "b.addEventListener('click', function () {" +
+    'var payload = {}; payload[b.getAttribute("data-appearance")] = b.getAttribute("data-value");' +
+    "post('/settings/appearance', payload).then(function (d) {" +
+    "if (d && d.success) { if (payload.theme && payload.theme !== 'system') { document.documentElement.setAttribute('data-theme', payload.theme); }" +
+    'var s = document.getElementById("appearance-status"); status(s, "Saved — applied to every page.", "ok"); }' +
+    "}); }); });" +
+    'document.querySelectorAll("[data-prefs]").forEach(function (b) {' +
+    "b.addEventListener('click', function () {" +
+    'var payload = {}; payload[b.getAttribute("data-prefs")] = b.getAttribute("data-value");' +
+    "post('/settings/prefs', payload).then(function (d) {" +
+    'var s = document.getElementById("time-status"); status(s, "Saved.", "ok");' +
+    "}); }); });" +
+    'var tz = document.getElementById("tz-select");' +
+    'if (tz) tz.addEventListener("change", function () {' +
+    "post('/settings/prefs', { display_timezone: tz.value }).then(function (d) {" +
+    'var s = document.getElementById("time-status"); status(s, "Saved — timestamps convert on reload.", "ok");' +
+    "}); });" +
+    'var df = document.getElementById("domain-add-form");' +
+    'if (df) df.addEventListener("submit", function (e) {' +
+    "e.preventDefault();" +
+    'var v = document.getElementById("new-domain").value;' +
+    'var s = document.getElementById("domain-status");' +
+    "post('/domains/add', { domain: v }).then(function (d) {" +
+    "if (d && d.success) { status(s, 'Domain added — verify it in Resend before sending.', 'ok'); setTimeout(function () { location.reload(); }, 800); }" +
+    "else { status(s, (d && d.error) || 'Could not add the domain.', 'error'); }" +
+    "}); });" +
+    'var lf = document.getElementById("label-add-form");' +
+    'if (lf) lf.addEventListener("submit", function (e) {' +
+    "e.preventDefault();" +
+    'var s = document.getElementById("label-status");' +
+    "post('/settings/labels/create', { name: document.getElementById(\"label-name\").value, kind: document.getElementById(\"label-kind\").value, color: document.getElementById(\"label-color\").value }).then(function (d) {" +
+    "if (d && d.success) { setTimeout(function () { location.reload(); }, 400); }" +
+    "else { status(s, (d && d.error) || 'Could not create it.', 'error'); }" +
+    "}); });" +
+    'document.querySelectorAll("[data-label-remove]").forEach(function (b) {' +
+    "b.addEventListener('click', function () {" +
+    "if (!window.confirm(\"Delete \" + b.getAttribute(\"data-name\") + \"? Mail keeps its other labels.\")) return;" +
+    "post('/settings/labels/remove', { id: b.getAttribute(\"data-label-remove\") }).then(function () { location.reload(); });" +
+    "}); });" +
+    "})();</scr" + "ipt>";
+
+  return new Response(
+    renderShell({
+      title: "Settings — Outbox",
+      active: "settings",
+      mailboxMode: true,
+      sideNav: sideNav,
+      uiTheme: prefs.theme,
+      uiAccent: prefs.accent,
+      token: token,
+      domains: [],
       showLogout: showLogout,
       content: content,
       extraCss: extraCss,
@@ -4540,7 +5597,12 @@ function renderShell(o) {
       "</a>"
     );
   };
-  const nav =
+  // Mailbox mode: the page passes a prebuilt folder navigation (Inbox,
+  // Starred, Drafts… + custom folders and labels). Without one, the shell
+  // falls back to the plain tool links so every route keeps working.
+  const nav = o.sideNav !== undefined
+    ? o.sideNav
+    :
     navLink("/" + tokenParam, "compose", "Compose", ICON_COMPOSE) +
     navLink("/inbox" + tokenParam, "inbox", "Inbox", ICON_INBOX, true) +
     navLink("/sent" + tokenParam, "sent", "Sent", ICON_SENT) +
@@ -4557,7 +5619,7 @@ function renderShell(o) {
     : "";
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en"${htmlThemeAttr(o.uiTheme)}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -4567,6 +5629,7 @@ function renderShell(o) {
 <title>${o.title}</title>
 <style>
  ${SHARED_CSS}
+ ${o.uiAccent ? accentOverrideCss(o.uiAccent) : ""}
  ${o.extraCss || ""}
 </style>
  ${THEME_SCRIPT}
@@ -4578,6 +5641,7 @@ function renderShell(o) {
       <span class="brand-icon">${ICON_BRAND}</span>
       <span>Outbox</span>
     </div>
+    ${o.mailboxMode ? '<button type="button" class="new-msg-btn" data-open-composer>' + ICON_COMPOSE + "<span>New message</span></button>" : ""}
     <nav class="nav">${nav}</nav>
     <div class="side-bottom">
       ${foot}
@@ -4588,18 +5652,21 @@ function renderShell(o) {
       <button type="button" class="menu-btn" id="menu-btn" aria-label="Open the navigation menu">${ICON_MENU}</button>
       <span class="topbar-brand"><span class="brand-icon">${ICON_BRAND}</span><span>Outbox</span></span>
       <span class="topbar-space"></span>
+      ${o.mailboxMode ? '<a class="topbar-link" href="/settings' + tokenParam + '" aria-label="Settings" title="Settings">' + ICON_SETTINGS + "</a>" : ""}
       <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch color theme">
         <span class="when-light">${ICON_MOON}<span class="btn-label">Dark mode</span></span>
         <span class="when-dark">${ICON_SUN}<span class="btn-label">Light mode</span></span>
       </button>
       ${logout}
     </header>
+    ${o.mailboxMode ? '<span class="prefs-ping" hidden></span>' : ""}
     <main class="main">
       <div class="content ${o.width || ""}">${o.content}</div>
     </main>
   </div>
 </div>
 <div class="drawer-backdrop" id="drawer-backdrop"></div>
+${o.mailboxMode ? composerOverlayHtml() : ""}
  ${o.script || ""}
 </body>
 </html>`;
@@ -4618,8 +5685,37 @@ function renderLoginPage(next, error) {
 <title>Log in — Outbox</title>
 <style>
  ${SHARED_CSS}
-  .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
-  .login-card { width: 100%; max-width: 360px; padding: 28px; }
+  .login-wrap { min-height: 100vh; display: flex; align-items: stretch; justify-content: center; }
+  .login-hero {
+    flex: 1.1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 48px 6%;
+    background: linear-gradient(150deg, var(--accent-soft) 0%, var(--bg-soft) 60%, var(--bg) 100%);
+    border-right: 1px solid var(--border);
+  }
+  .login-hero .login-brand { font-size: 17px; font-weight: 700; margin-bottom: 26px; }
+  .hero-title {
+    font-size: 34px;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    font-weight: 700;
+    margin: 0 0 18px;
+  }
+  .hero-points { list-style: none; padding: 0; margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.7; }
+  .hero-points li { padding-left: 22px; position: relative; margin: 8px 0; }
+  .hero-points li::before { content: "✓"; position: absolute; left: 0; color: var(--accent); font-weight: 700; }
+  .login-side { flex: 1; display: flex; align-items: center; justify-content: center; padding: 32px 16px; }
+  .login-card { width: 100%; max-width: 380px; padding: 30px; box-shadow: var(--shadow); }
+  .login-title { margin: 0 0 4px; font-size: 22px; letter-spacing: -0.01em; }
+  @media (max-width: 760px) {
+    .login-wrap { flex-direction: column; }
+    .login-hero { border-right: none; border-bottom: 1px solid var(--border); padding: 34px 24px 26px; }
+    .hero-title { font-size: 26px; }
+    .hero-points { display: none; }
+    .login-side { padding: 26px 16px; }
+  }
   .login-brand { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
   .login-card .sub { color: var(--muted); font-size: 14px; margin: 6px 0 4px; }
   .login-card .warn { margin: 12px 0 0; }
@@ -4657,27 +5753,38 @@ function renderLoginPage(next, error) {
   </button>
 </div>
 <div class="login-wrap">
-  <div class="card login-card">
+  <div class="login-hero">
     <div class="login-brand"><span class="brand-icon">${ICON_BRAND}</span><span>Outbox</span></div>
-    <p class="sub">Enter the password to continue.</p>
-    ${error ? '<div class="warn" role="alert">' + escapeHtml(error) + "</div>" : ""}
-    <form method="post" action="/login" id="login-form">
-      <label for="password">Password</label>
-      <div class="pw-row">
-        <input id="password" type="password" name="password" required autofocus autocomplete="current-password" spellcheck="false">
-        <button type="button" id="pw-toggle" aria-pressed="false" aria-label="Show or hide the password">Show</button>
-      </div>
-      <input type="hidden" name="next" value="${escapeHtml(next)}">
-      <button type="submit" class="btn block">Log in</button>
-    </form>
-    <p class="muted login-hint">Stays signed in for 30 days on this browser.</p>
+    <p class="hero-title">Your mailbox,<br>delivered.</p>
+    <ul class="hero-points">
+      <li>Send and receive from your own domains</li>
+      <li>Threads, drafts, stars, folders and labels</li>
+      <li>An archive that stays yours, on Neon</li>
+    </ul>
+  </div>
+  <div class="login-side">
+    <div class="card login-card">
+      <h1 class="login-title">Welcome back</h1>
+      <p class="sub">Enter the password to continue.</p>
+      ${error ? '<div class="warn" role="alert">' + escapeHtml(error) + "</div>" : ""}
+      <form method="post" action="/login" id="login-form">
+        <label for="password">Password</label>
+        <div class="pw-row">
+          <input id="password" type="password" name="password" required autofocus autocomplete="current-password" spellcheck="false">
+          <button type="button" id="pw-toggle" aria-pressed="false" aria-label="Show or hide the password">Show</button>
+        </div>
+        <input type="hidden" name="next" value="${escapeHtml(next)}">
+        <button type="submit" class="btn block">Log in</button>
+      </form>
+      <p class="muted login-hint">Stays signed in for 30 days on this browser.</p>
+    </div>
   </div>
 </div>
 </body>
 </html>`;
 }
 
-function renderPage(domains, token, showLogout, sigTemplate) {
+function renderPage(domains, token, showLogout, sigTemplate, prefs, sideNav) {
   const domainsJson = JSON.stringify(domains).replace(/</g, "\\u003c");
   const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
   const blockedJson = JSON.stringify(Array.from(BLOCKED_EXTS)).replace(/</g, "\\u003c");
@@ -5099,8 +6206,12 @@ function renderPage(domains, token, showLogout, sigTemplate) {
 </script>`;
 
   return renderShell({
-    title: "Outbox",
+    title: "New message — Outbox",
     active: "compose",
+    mailboxMode: true,
+    sideNav: sideNav,
+    uiTheme: prefs.theme,
+    uiAccent: prefs.accent,
     token: token,
     domains: domains,
     showLogout: showLogout,
@@ -5256,7 +6367,7 @@ function renderDomainsPage(domains, token, showLogout) {
 // below. The schedule form doubles as the edit form — Edit fills it from
 // AUTOS and switches it into update mode. All rows the server renders go
 // through escapeHtml; the client script builds nothing from raw HTML.
-function renderAutomationPage(domains, lists, members, autos, token, showLogout) {
+function renderAutomationPage(domains, lists, members, autos, token, showLogout, sideNav, prefs) {
   const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
   const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
   const autosJson = JSON.stringify(autos).replace(/</g, "\\u003c");
@@ -5826,6 +6937,10 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
   return renderShell({
     title: "Automation — Outbox",
     active: "automation",
+    mailboxMode: true,
+    sideNav: sideNav,
+    uiTheme: prefs.theme,
+    uiAccent: prefs.accent,
     token: token,
     domains: domains,
     showLogout: showLogout,
@@ -5841,7 +6956,7 @@ function renderAutomationPage(domains, lists, members, autos, token, showLogout)
 // HTML only — no inline script runs on this page.
 // view: { q, status, filtered, totalMatches, notice, importError } — the
 // last two carry the outcome shown after POST /sent/import.
-function renderSentPage(rows, token, domains, showLogout, view) {
+function renderSentPage(rows, token, domains, showLogout, view, sideNav, prefs) {
   const v = view || { q: "", status: "", filtered: false, totalMatches: null, notice: null, importError: "" };
   const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
 
@@ -6046,6 +7161,10 @@ function renderSentPage(rows, token, domains, showLogout, view) {
   return renderShell({
     title: "Sent Messages — Outbox",
     active: "sent",
+    mailboxMode: true,
+    sideNav: sideNav,
+    uiTheme: prefs.theme,
+    uiAccent: prefs.accent,
     token: token,
     domains: domains,
     showLogout: showLogout,
@@ -6055,7 +7174,7 @@ function renderSentPage(rows, token, domains, showLogout, view) {
   });
 }
 
-function renderUsagePage(stats, token, domains, showLogout, storage) {
+function renderUsagePage(stats, token, domains, showLogout, storage, sideNav, prefs) {
   const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
 
   const isResend = stats.source === "resend";
@@ -6305,6 +7424,10 @@ function renderUsagePage(stats, token, domains, showLogout, storage) {
   return renderShell({
     title: "API Usage — Outbox",
     active: "usage",
+    mailboxMode: true,
+    sideNav: sideNav,
+    uiTheme: prefs.theme,
+    uiAccent: prefs.accent,
     token: token,
     domains: domains,
     showLogout: showLogout,
