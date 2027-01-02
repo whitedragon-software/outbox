@@ -2392,9 +2392,8 @@ async function handleRequest(request, env, ctx) {
         } catch {}
       }
       const domains = env.DB ? await getDomains(env) : [];
-      const firstDomain = domains.length ? domains[0] : "";
       return new Response(
-        renderComposerModal(token, firstDomain, draft),
+        renderComposerModal(token, domains, draft),
         { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
       );
     }
@@ -4088,6 +4087,10 @@ const ICON_DRAFTS =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
   'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
+const ICON_COLLAPSE =
+  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg>';
 const ICON_TRASH =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
   'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -4190,17 +4193,41 @@ const THEME_SCRIPT = `<script>
     if (ov) { ov.hidden = true; ov.innerHTML = ""; }
     document.body.classList.remove("composer-open");
   }
+  // The composer fragment is fetched once and cached: after the first
+  // load (or the idle prefetch below) New message opens instantly. A
+  // draft prefill needs a fresh fetch with the draft id.
+  window.__composerCache = null;
+  window.__composerPrefetch = function () {
+    if (window.__composerCache) return;
+    var tok = new URLSearchParams(window.location.search).get("token");
+    fetch("/compose/modal" + (tok ? "?token=" + encodeURIComponent(tok) : ""))
+      .then(function (r) { return r.ok ? r.text() : Promise.reject(new Error("HTTP " + r.status)); })
+      .then(function (html) { window.__composerCache = html; })
+      .catch(function () {});
+  };
   window.openComposer = function (draftId) {
     var ov = document.getElementById("composer-overlay");
     if (!ov) return;
-    var tok = new URLSearchParams(window.location.search).get("token");
+    document.body.classList.add("composer-open");
+    if (!draftId && window.__composerCache) {
+      ov.innerHTML = '<div class="composer-window">' + window.__composerCache + "</div>";
+      ov.hidden = false;
+      var s0 = ov.querySelector("script");
+      if (s0) {
+        var n0 = document.createElement("script");
+        n0.textContent = s0.textContent;
+        ov.appendChild(n0);
+      }
+      return;
+    }
     ov.innerHTML = '<div class="composer-loading">Loading…</div>';
     ov.hidden = false;
-    document.body.classList.add("composer-open");
+    var tok = new URLSearchParams(window.location.search).get("token");
     fetch("/compose/modal" + (draftId ? "?draft=" + encodeURIComponent(draftId) + "&" : "?") +
       (tok ? "token=" + encodeURIComponent(tok) : ""))
       .then(function (r) { return r.ok ? r.text() : Promise.reject(new Error("HTTP " + r.status)); })
       .then(function (html) {
+        if (!draftId) window.__composerCache = html;
         ov.innerHTML = '<div class="composer-window">' + html + "</div>";
         var s = ov.querySelector("script");
         if (s) {
@@ -4215,6 +4242,11 @@ const THEME_SCRIPT = `<script>
         setTimeout(closeComposer, 2500);
       });
   };
+  // Prefetch the composer shortly after the mailbox settles.
+  if (document.querySelector("[data-open-composer]")) {
+    if (window.requestIdleCallback) window.requestIdleCallback(window.__composerPrefetch, { timeout: 2000 });
+    else setTimeout(window.__composerPrefetch, 900);
+  }
   window.closeComposer = closeComposer;
   document.addEventListener("click", function (e) {
     var b = e.target.closest ? e.target.closest("[data-open-composer]") : null;
@@ -4492,6 +4524,33 @@ const SHARED_CSS = `
   .nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .nav-link.active svg { opacity: 1; }
   .nav-badge { margin-left: auto; background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; line-height: 1.4; }
+  .side-collapse {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 7px;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .side-collapse:hover { background: var(--hover); color: var(--fg); }
+  /* Collapsed: an icon-only rail, Proton-style */
+  body.sidebar-collapsed .sidebar { width: 64px; padding-left: 8px; padding-right: 8px; }
+  body.sidebar-collapsed .sidebar .brand span:last-child,
+  body.sidebar-collapsed .sidebar .new-msg-btn span,
+  body.sidebar-collapsed .sidebar .nav-link span,
+  body.sidebar-collapsed .sidebar .nav-section,
+  body.sidebar-collapsed .sidebar .side-foot { display: none; }
+  body.sidebar-collapsed .sidebar .new-msg-btn { padding: 11px 0; }
+  body.sidebar-collapsed .sidebar .new-msg-btn svg { margin: 0 auto; }
+  body.sidebar-collapsed .sidebar .nav-link { justify-content: center; padding: 10px 0; position: relative; }
+  body.sidebar-collapsed .sidebar .nav-badge { position: absolute; top: 2px; right: 2px; margin: 0; padding: 0 5px; font-size: 9px; }
+  body.sidebar-collapsed .sidebar .folder-dot { margin: 0 auto; }
   .new-msg-btn {
     display: flex;
     align-items: center;
@@ -4534,50 +4593,138 @@ const SHARED_CSS = `
     transition: background 0.14s ease;
   }
   .topbar-link:hover { background: var(--hover); }
+  /* Proton Mail arrangement: the composer fills the whole window except
+     the sidebar — a full-height pane, no backdrop, no centering. */
   .composer-overlay {
     position: fixed;
-    inset: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: var(--side-w, 236px);
     z-index: 60;
-    background: rgba(12, 14, 18, 0.5);
+    background: var(--bg);
     display: flex;
-    align-items: flex-end;
-    justify-content: center;
-    padding: 0;
+    flex-direction: column;
   }
-  .composer-loading { margin: 40vh auto 0; color: #fff; font-size: 14px; }
+  body.sidebar-collapsed .composer-overlay { left: 64px; }
+  .composer-loading { margin: auto; color: var(--muted); font-size: 14px; }
   .composer-window {
     width: 100%;
-    max-width: 720px;
-    max-height: 92vh;
+    height: 100%;
     overflow-y: auto;
     background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 14px 14px 0 0;
-    box-shadow: 0 -12px 40px rgba(12, 14, 18, 0.35);
+    display: flex;
+    flex-direction: column;
     padding: 0;
   }
   .composer-head {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    padding: 13px 18px;
+    gap: 12px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--border);
     background: var(--bg-soft);
-    border-radius: 14px 14px 0 0;
   }
-  .composer-body { padding: 16px 18px 6px; }
-  .composer-body input[type=text], .composer-body textarea {
-    margin-bottom: 10px;
+  .composer-title { font-size: 14.5px; }
+  .composer-head-space { flex: 1; }
+  .composer-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
     border: none;
-    border-bottom: 1px solid var(--border);
-    border-radius: 0;
-    padding: 9px 2px;
     background: transparent;
-    box-shadow: none;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 8px;
+    transform: rotate(90deg);
   }
-  .composer-body input[name=to] { font-weight: 600; }
-  .composer-body textarea { min-height: 150px; resize: vertical; line-height: 1.6; }
-  .composer-body input:focus, .composer-body textarea:focus { border-bottom-color: var(--accent); box-shadow: none; }
+  .composer-close:hover { background: var(--hover); color: var(--fg); }
+  .composer-fields { padding: 4px 20px 0; }
+  .composer-row { display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); }
+  .composer-label { flex: none; width: 62px; margin: 0; font-size: 12.5px; color: var(--muted); }
+  .composer-input {
+    flex: 1;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 11px 2px;
+    box-shadow: none;
+    font: inherit;
+    font-size: 13.5px;
+  }
+  .composer-input:focus { box-shadow: none; }
+  .composer-row:focus-within { border-bottom-color: var(--accent); }
+  .composer-ccbtn {
+    flex: none;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 4px 6px;
+    border-radius: 6px;
+  }
+  .composer-ccbtn:hover { color: var(--accent); background: var(--accent-soft); }
+  .composer-bodywrap { flex: 1; display: flex; padding: 0 20px; min-height: 0; }
+  .composer-textarea {
+    flex: 1;
+    border: none;
+    resize: none;
+    background: transparent;
+    padding: 14px 2px;
+    font: inherit;
+    font-size: 14px;
+    line-height: 1.65;
+    min-height: 0;
+  }
+  .composer-textarea:focus { outline: none; }
+  .composer-attach {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 20px;
+    border-top: 1px solid var(--border);
+  }
+  .sr-only-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+  .composer-file-list { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; padding: 0; margin: 0; }
+  .file-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--bg-soft);
+  }
+  .file-remove { border: none; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 2px; }
+  .file-remove:hover { color: var(--err); }
+  .composer-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 20px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-soft);
+  }
+  .composer-space { flex: 1; }
+  .composer-hint { font-size: 12px; color: var(--muted); margin: 0; }
+  @media (max-width: 860px) {
+    .composer-overlay { left: 0; }
+    body.sidebar-collapsed .composer-overlay { left: 0; }
+  }
   .composer-hint { font-size: 12px; color: var(--muted); margin: 2px 0 10px; }
   .composer-foot { display: flex; align-items: center; gap: 10px; padding: 4px 0 14px; }
   .composer-space { flex: 1; }
@@ -4769,6 +4916,8 @@ const SHARED_CSS = `
     .card { padding: 16px; }
     .inbox-tabs { overflow-x: auto; scrollbar-width: none; }
     .inbox-tabs::-webkit-scrollbar { display: none; }
+    .composer-overlay { left: 0; }
+    body.sidebar-collapsed .composer-overlay { left: 0; }
   }
   @media (max-width: 480px) {
     .theme-toggle .btn-label, .logout-btn .btn-label { display: none; }
@@ -5098,9 +5247,14 @@ async function renderMailboxPage(env, token, showLogout, view, threadId) {
 // own tiny script: it posts the same /send endpoint the full composer
 // uses (multipart), can save the message as a draft, and refreshes the
 // mailbox when done.
-function renderComposerModal(token, firstDomain, draft) {
+// The composer fragment loaded by the New message button. In 0.16.1 it
+// renders as a full-height pane right of the sidebar — the exact Proton
+// Mail arrangement — with From, To, CC and BCC rows, a subject, the body,
+// a hidden file input (so the browser's localized file-picker text never
+// shows) and a footer with Save draft and Send.
+function renderComposerModal(token, domains, draft) {
   const tokenJson = JSON.stringify(token || "").replace(/</g, "\\u003c");
-  const domainJson = JSON.stringify(firstDomain || "").replace(/</g, "\\u003c");
+  const domainsJson = JSON.stringify(domains || []).replace(/</g, "\\u003c");
   const draftJson = JSON.stringify(draft ? {
     id: draft.id,
     to: draft.to_address || "",
@@ -5109,56 +5263,145 @@ function renderComposerModal(token, firstDomain, draft) {
   } : null).replace(/</g, "\\u003c");
   return `
 <div class="composer-head">
-  <strong>${draft ? "Edit draft" : "New message"}</strong>
-  <button type="button" class="btn ghost small" data-close-composer aria-label="Close">✕</button>
+  <button type="button" class="composer-close" data-close-composer aria-label="Close the composer">${ICON_LOGOUT}</button>
+  <strong class="composer-title">${draft ? "Edit draft" : "New message"}</strong>
+  <span class="composer-head-space"></span>
+  <button type="button" class="btn ghost small" data-close-composer>Minimize</button>
 </div>
-<div class="composer-body">
-  ${firstDomain ? "" : '<div class="warn">No sending domain yet — add one under Settings → Domain names before sending.</div>'}
-  <form id="composer-form">
-    <input name="to" type="text" placeholder="To — name@example.com (comma-separate for multiple)" autocomplete="off" required>
-    <input name="subject" type="text" placeholder="Subject" autocomplete="off" required>
-    <textarea name="text" rows="9" placeholder="Write your message…"></textarea>
-    <input type="file" class="composer-files" multiple aria-label="Attachments">
-    <div class="composer-hint">Any file type accepted — up to 10 files, 10 MB each, 25 MB total. Blocked types travel as a zip.</div>
-    <div class="composer-foot">
-      <button type="button" class="btn ghost small" id="composer-save-draft">Save draft</button>
-      <span class="composer-space"></span>
-      <span class="status" id="composer-status"></span>
-      <button type="submit" class="btn">Send</button>
-    </div>
-  </form>
+<div class="composer-fields">
+  <div class="composer-row">
+    <label class="composer-label" for="composer-from">From</label>
+    <select id="composer-from" class="composer-input" aria-label="Sending address"></select>
+  </div>
+  <div class="composer-row">
+    <label class="composer-label" for="composer-to">To</label>
+    <input id="composer-to" name="to" type="text" class="composer-input" placeholder="name@example.com (comma-separate for multiple)" autocomplete="off" required>
+    <button type="button" class="composer-ccbtn" data-show-field="cc">Cc</button>
+    <button type="button" class="composer-ccbtn" data-show-field="bcc">Bcc</button>
+  </div>
+  <div class="composer-row composer-extra" id="composer-cc-row" hidden>
+    <label class="composer-label" for="composer-cc">Cc</label>
+    <input id="composer-cc" name="cc" type="text" class="composer-input" placeholder="name@example.com (comma-separate for multiple)" autocomplete="off">
+  </div>
+  <div class="composer-row composer-extra" id="composer-bcc-row" hidden>
+    <label class="composer-label" for="composer-bcc">Bcc</label>
+    <input id="composer-bcc" name="bcc" type="text" class="composer-input" placeholder="name@example.com (comma-separate for multiple)" autocomplete="off">
+  </div>
+  <div class="composer-row">
+    <label class="composer-label" for="composer-subject">Subject</label>
+    <input id="composer-subject" name="subject" type="text" class="composer-input" placeholder="Subject" autocomplete="off" required>
+  </div>
 </div>
+<div class="composer-bodywrap">
+  <textarea id="composer-text" name="text" class="composer-textarea" placeholder="Write your message…"></textarea>
+</div>
+<div class="composer-attach">
+  <input id="composer-file" type="file" class="sr-only-input" multiple aria-label="Attach files">
+  <button type="button" class="btn ghost small" id="composer-attach-btn">${ICON_ARCHIVE}<span>Attach files</span></button>
+  <ul id="composer-file-list" class="composer-file-list" hidden></ul>
+  <span class="composer-hint">Any file type, up to 10 files, 10 MB each, 25 MB total. Blocked types travel as a zip.</span>
+</div>
+<div class="composer-foot">
+  <button type="button" class="btn ghost small" id="composer-save-draft">Save draft</button>
+  <span class="composer-space"></span>
+  <span class="status" id="composer-status"></span>
+  <button type="submit" class="btn" id="composer-send">Send</button>
+</div>
+<form id="composer-form" hidden></form>
 <script>
 (function () {
   var TOKEN = ${tokenJson};
-  var DOMAIN = ${domainJson};
+  var DOMAINS = ${domainsJson};
   var DRAFT = ${draftJson};
   var form = document.getElementById("composer-form");
+  var toEl = document.getElementById("composer-to");
+  var ccEl = document.getElementById("composer-cc");
+  var bccEl = document.getElementById("composer-bcc");
+  var subjEl = document.getElementById("composer-subject");
+  var textEl = document.getElementById("composer-text");
   var status = document.getElementById("composer-status");
   function setStatus(msg, kind) { status.textContent = msg; status.className = "status " + (kind || ""); }
   function withToken(url) { return url + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : ""); }
-  if (DRAFT) {
-    form.to.value = DRAFT.to;
-    form.subject.value = DRAFT.subject;
-    form.text.value = DRAFT.body;
+
+  var fromSel = document.getElementById("composer-from");
+  DOMAINS.forEach(function (d) {
+    var o = document.createElement("option");
+    o.value = d; o.textContent = "noreply@" + d;
+    fromSel.appendChild(o);
+  });
+  if (DRAFT && DRAFT.to) {
+    var m = /@([^.]+)/.exec(DRAFT.to);
+    // prefill nothing here — the From stays the first verified domain
   }
-  function collectFiles() {
-    var input = form.querySelector(".composer-files");
-    var files = Array.prototype.slice.call(input.files || []);
+
+  document.querySelectorAll("[data-show-field]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var row = document.getElementById("composer-" + b.getAttribute("data-show-field") + "-row");
+      if (row) { row.hidden = false; b.style.display = "none"; var inp = row.querySelector("input"); if (inp) inp.focus(); }
+    });
+  });
+
+  var fileInput = document.getElementById("composer-file");
+  var attachBtn = document.getElementById("composer-attach-btn");
+  var fileList = document.getElementById("composer-file-list");
+  var files = [];
+  attachBtn.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () {
+    Array.prototype.forEach.call(fileInput.files, function (f) { files.push(f); });
+    fileInput.value = "";
+    renderFiles();
+  });
+  function renderFiles() {
+    fileList.hidden = files.length === 0;
+    fileList.innerHTML = files.map(function (f, i) {
+      var kb = f.size > 1048576 ? (f.size / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(f.size / 1024)) + " KB";
+      return '<li class="file-chip">' + String(f.name).replace(/[<>&]/g, "") +
+        ' <span class="muted">' + kb + '</span> <button type="button" class="file-remove" data-i="' + i + '" aria-label="Remove">×</button></li>';
+    }).join("");
+    fileList.querySelectorAll(".file-remove").forEach(function (b) {
+      b.addEventListener("click", function () { files.splice(Number(b.getAttribute("data-i")), 1); renderFiles(); });
+    });
+  }
+
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    if (!DOMAINS.length) { setStatus("Add a sending domain first (Settings → Domain names).", "error"); return; }
     var total = 0, bad = null;
     for (var i = 0; i < files.length; i++) {
       total += files[i].size;
       if (files[i].size > 10485760) bad = files[i].name;
     }
-    if (bad) return { error: '"' + bad + '" is over the 10 MB per-file cap.' };
-    if (files.length > 10) return { error: "Up to 10 files per message." };
-    if (total > 26214400) return { error: "Attachments are capped at 25 MB per message." };
-    return { files: files };
-  }
-  function postSend(fd) {
-    return fetch(withToken("/send"), { method: "POST", body: fd })
-      .then(function (r) { return r.json(); });
-  }
+    if (bad) { setStatus('"' + bad + '" is over the 10 MB per-file cap.', "error"); return; }
+    if (files.length > 10) { setStatus("Up to 10 files per message.", "error"); return; }
+    if (total > 26214400) { setStatus("Attachments are capped at 25 MB per message.", "error"); return; }
+    var fd = new FormData();
+    fd.append("to", toEl.value);
+    if (ccEl.value.trim()) fd.append("cc", ccEl.value);
+    if (bccEl.value.trim()) fd.append("bcc", bccEl.value);
+    fd.append("subject", subjEl.value);
+    fd.append("text", textEl.value);
+    fd.append("from_local", "noreply");
+    fd.append("from_domain", fromSel.value || DOMAINS[0]);
+    files.forEach(function (f) { fd.append("attachments", f, f.name); });
+    var btn = document.getElementById("composer-send");
+    btn.disabled = true;
+    setStatus("Sending…", "");
+    fetch(withToken("/send"), { method: "POST", body: fd })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d && d.success) {
+          setStatus("Sent — delivered via Resend.", "ok");
+          deleteDraft().then(function () { setTimeout(function () { window.closeComposer(); window.location.reload(); }, 700); });
+        } else {
+          setStatus((d && d.error) || "Could not send the message.", "error");
+          btn.disabled = false;
+        }
+      }).catch(function (err) {
+        setStatus("Network error: " + err, "error");
+        btn.disabled = false;
+      });
+  });
+
   function deleteDraft() {
     if (!DRAFT) return Promise.resolve();
     return fetch(withToken("/inbox/draft/delete"), {
@@ -5167,34 +5410,7 @@ function renderComposerModal(token, firstDomain, draft) {
       body: JSON.stringify({ id: DRAFT.id })
     }).catch(function () {});
   }
-  form.addEventListener("submit", function (e) {
-    e.preventDefault();
-    var cf = collectFiles();
-    if (cf.error) { setStatus(cf.error, "error"); return; }
-    if (!DOMAIN) { setStatus("Add a sending domain first (Settings → Domain names).", "error"); return; }
-    var fd = new FormData();
-    fd.append("to", form.to.value);
-    fd.append("subject", form.subject.value);
-    fd.append("text", form.text.value);
-    fd.append("from_local", "noreply");
-    fd.append("from_domain", DOMAIN);
-    for (var i = 0; i < cf.files.length; i++) fd.append("attachments", cf.files[i], cf.files[i].name);
-    var btn = form.querySelector("button[type=submit]");
-    btn.disabled = true;
-    setStatus("Sending…", "");
-    postSend(fd).then(function (d) {
-      if (d && d.success) {
-        setStatus("Sent — delivered via Resend.", "ok");
-        deleteDraft().then(function () { setTimeout(function () { window.closeComposer(); window.location.reload(); }, 700); });
-      } else {
-        setStatus((d && d.error) || "Could not send the message.", "error");
-        btn.disabled = false;
-      }
-    }).catch(function (err) {
-      setStatus("Network error: " + err, "error");
-      btn.disabled = false;
-    });
-  });
+
   document.getElementById("composer-save-draft").addEventListener("click", function () {
     var btn = this;
     btn.disabled = true;
@@ -5202,15 +5418,10 @@ function renderComposerModal(token, firstDomain, draft) {
     fetch(withToken("/inbox/draft"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id: DRAFT ? DRAFT.id : null,
-        to: form.to.value,
-        subject: form.subject.value,
-        body: form.text.value
-      })
+      body: JSON.stringify({ id: DRAFT ? DRAFT.id : null, to: toEl.value, subject: subjEl.value, body: textEl.value })
     }).then(function (r) { return r.json(); }).then(function (d) {
       if (d && d.success) {
-        DRAFT = { id: d.id, to: form.to.value, subject: form.subject.value, body: form.text.value };
+        DRAFT = { id: d.id, to: toEl.value, subject: subjEl.value, body: textEl.value };
         setStatus("Draft saved — find it in the Drafts folder.", "ok");
       } else {
         setStatus((d && d.error) || "Could not save the draft.", "error");
@@ -5221,9 +5432,18 @@ function renderComposerModal(token, firstDomain, draft) {
       btn.disabled = false;
     });
   });
+
+  if (DRAFT) {
+    toEl.value = DRAFT.to;
+    subjEl.value = DRAFT.subject;
+    textEl.value = DRAFT.body;
+  }
+  toEl.focus();
 })();
 </scr` + `ipt>`;
 }
+
+
 
 // The Proton-style folder navigation shared by every mailbox-era page:
 // built-ins first, then the user's custom folders and labels. Counts are
@@ -5299,8 +5519,8 @@ async function buildMailboxNav(env, token, active) {
 }
 
 // The shared composer overlay: every page can call openComposer() — the
-// fragment is fetched from /compose/modal, dropped into a fixed overlay,
-// and removed on close. Drafts pass ?draft=<id> for prefill.
+// fragment is fetched (and cached) from /compose/modal, dropped into a
+// fixed overlay, and removed on close. Drafts pass ?draft=<id>.
 function composerOverlayHtml() {
   return '<div class="composer-overlay" id="composer-overlay" hidden></div>';
 }
@@ -5350,10 +5570,6 @@ function htmlThemeAttr(theme) {
   return theme === "dark" ? ' data-theme="dark"' : theme === "light" ? ' data-theme="light"' : "";
 }
 
-// The Settings hub (0.16.0): Appearance, Language & time, Domain names,
-// Folders & labels — Proton-style sections with a section list on the
-// left. Domain management moved here from its old page; Usage stays a
-// standalone dashboard linked from the section list.
 const SETTINGS_CSS = `
   .settings-grid { display: flex; gap: 20px; align-items: flex-start; }
   .settings-nav { flex: none; width: 190px; display: flex; flex-direction: column; gap: 4px; }
@@ -5640,6 +5856,7 @@ function renderShell(o) {
     <div class="brand">
       <span class="brand-icon">${ICON_BRAND}</span>
       <span>Outbox</span>
+      ${o.mailboxMode ? '<button type="button" class="side-collapse" data-sidebar-collapse aria-label="Collapse or expand the sidebar" title="Collapse sidebar">${ICON_COLLAPSE}</button>' : ""}
     </div>
     ${o.mailboxMode ? '<button type="button" class="new-msg-btn" data-open-composer>' + ICON_COMPOSE + "<span>New message</span></button>" : ""}
     <nav class="nav">${nav}</nav>
