@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.16.2
+
+### Changed
+- **The tab-strip subtitles are gone** ("Drafts are kept here…",
+  "Receiving is powered by Cloudflare Email Routing…") — the list speaks
+  for itself.
+- **The message list is a full-width card with compact Proton rows.**
+  Each conversation is a single tight bar — sender and date on top,
+  subject, snippet and recipients inline below — inside a rounded card
+  that still spans the whole window.
+- **Usage moved into the sidebar** (More section, next to Automation).
+- **The sidebar collapse works properly now**: an animated width
+  transition with text clipped cleanly (no half-letter leftovers), the
+  chevron flips direction, and when collapsed both the chevron and the
+  logo expand the rail back.
+- **The reading pane lost its chunkiness**: tighter toolbar, compact
+  message headers and slimmer action rows.
+- **Move / Label as are Proton-style dropdown menus now** — small
+  animated menus with colored folder dots — in the conversation toolbar
+  and on each individual message (replacing the clunky select boxes).
+- **Folders & labels colors are picked with color swatches**, not hex
+  text; creating or deleting a folder/label updates the page in place —
+  no reload, no flashing.
+- **Animations throughout**: the composer slides in, menus fade open,
+  rows and swatches respond to hover; mobile spacing tightened (snippets
+  hide on narrow screens).
+
+### Added
+- **Pagination, Proton-style.** Settings → Appearance has a "Messages
+  per page" setting (10 / 25 / 50 / 100); the mailbox pages over
+  conversations with a pager — `← Page x of y · n conversations →` — at
+  the bottom of the list.
+
+### Verified
+- **232 checks** pass, including the pager with a two-thread inbox at
+  page size 1, the page-size setting round-trip, the swatch picker and
+  the no-reload label create/remove, plus every flow from 0.16.1 and
+  0.16.0.
+
 ## 0.16.1
 
 ### Fixed
