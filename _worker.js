@@ -720,6 +720,8 @@ const PG_SCHEMA_STATEMENTS = [
     "folder TEXT NOT NULL DEFAULT 'inbox', " +
     "starred INTEGER NOT NULL DEFAULT 0, " +
     "labels TEXT NOT NULL DEFAULT '', " +
+    "list_unsub TEXT, " +
+    "list_id TEXT, " +
     "resend_id TEXT, " +
     "created_at TEXT NOT NULL DEFAULT (" + PG_NOW_TEXT + ")" +
     ")",
@@ -785,6 +787,8 @@ const PG_COLUMN_MIGRATIONS = [
   pgAddColumn("inbox", "folder", "TEXT NOT NULL DEFAULT 'inbox'"),
   pgAddColumn("inbox", "starred", "INTEGER NOT NULL DEFAULT 0"),
   pgAddColumn("inbox", "labels", "TEXT NOT NULL DEFAULT ''"),
+  pgAddColumn("inbox", "list_unsub", "TEXT"),
+  pgAddColumn("inbox", "list_id", "TEXT"),
   // one-time carry-over: 0.15.x marked trash with the trashed flag —
   // 0.16.0 keeps trash as a folder value instead
   "UPDATE inbox SET folder = 'trash' WHERE trashed = 1 AND folder = 'inbox'",
@@ -2321,6 +2325,27 @@ async function handleRequest(request, env, ctx) {
         }
         return json({ success: true, action: action });
       }
+      if (action === "unread") {
+        await env.DB.prepare(
+          "UPDATE inbox SET read = 0 WHERE COALESCE(thread_root, id) = ? AND direction = 'in'"
+        ).bind(root).run();
+        return json({ success: true, action: action });
+      }
+      if (action === "snooze" || action === "unsnooze") {
+        const folder = action === "snooze" ? "snoozed" : "inbox";
+        await env.DB.prepare(
+          "UPDATE inbox SET folder = ? WHERE COALESCE(thread_root, id) = ?"
+        ).bind(folder, root).run();
+        return json({ success: true, action: action });
+      }
+      if (action === "folder") {
+        const fid = parseInt(body && body.folder, 10);
+        if (isNaN(fid)) return json({ success: false, error: "folder id is required." }, 400);
+        await env.DB.prepare(
+          "UPDATE inbox SET folder = ? WHERE COALESCE(thread_root, id) = ?"
+        ).bind(String(fid), root).run();
+        return json({ success: true, action: action });
+      }
       if (action === "purge") {
         const del = await env.DB.prepare(
           "DELETE FROM inbox WHERE COALESCE(thread_root, id) = ?"
@@ -2375,6 +2400,74 @@ async function handleRequest(request, env, ctx) {
         "DELETE FROM inbox WHERE id = ? AND direction = 'draft'"
       ).bind(id).run();
       return json({ success: true, deleted: (del.meta && del.meta.changes) || 0 });
+    }
+
+    // Per-message flags (the reading pane's message-level widgets): mark
+    // read/unread, star, delete the single message, move it, label it.
+    if (request.method === "POST" && url.pathname === "/inbox/msgflag") {
+      if (!(await isAuthorized(request, env))) return json({ success: false, error: "Unauthorized." }, 401);
+      if (!env.DB) return json({ success: false, error: "No database configured." }, 500);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ success: false, error: "Request body must be valid JSON." }, 400);
+      }
+      const id = parseInt(body && body.id, 10);
+      const action = String((body && body.action) || "");
+      if (isNaN(id)) return json({ success: false, error: "id is required." }, 400);
+      await ensureSchema(env);
+      const exists = await env.DB.prepare("SELECT id FROM inbox WHERE id = ?").bind(id).first();
+      if (!exists) return json({ success: false, error: "That message no longer exists." }, 404);
+
+      if (action === "read" || action === "unread") {
+        await env.DB.prepare("UPDATE inbox SET read = ? WHERE id = ?")
+          .bind(action === "read" ? 1 : 0, id).run();
+        return json({ success: true });
+      }
+      if (action === "star" || action === "unstar") {
+        await env.DB.prepare("UPDATE inbox SET starred = ? WHERE id = ?")
+          .bind(action === "star" ? 1 : 0, id).run();
+        return json({ success: true });
+      }
+      if (action === "delete") {
+        await env.DB.prepare("DELETE FROM inbox WHERE id = ?").bind(id).run();
+        return json({ success: true });
+      }
+      if (action === "archive" || action === "spam" || action === "trash" || action === "inbox") {
+        const folder = action === "inbox" ? "inbox" : action;
+        await env.DB.prepare(
+          "UPDATE inbox SET folder = ?, trashed = CASE WHEN ? = 'trash' THEN 1 ELSE 0 END WHERE id = ?"
+        ).bind(folder, folder, id).run();
+        return json({ success: true });
+      }
+      if (action === "snooze" || action === "unsnooze") {
+        await env.DB.prepare("UPDATE inbox SET folder = ? WHERE id = ?")
+          .bind(action === "snooze" ? "snoozed" : "inbox", id).run();
+        return json({ success: true });
+      }
+      if (action === "folder") {
+        const fid = parseInt(body && body.folder, 10);
+        if (isNaN(fid)) return json({ success: false, error: "folder id is required." }, 400);
+        await env.DB.prepare("UPDATE inbox SET folder = ? WHERE id = ?")
+          .bind(String(fid), id).run();
+        return json({ success: true });
+      }
+      if (action === "label" || action === "unlabel") {
+        const lid = parseInt(body && body.label, 10);
+        if (isNaN(lid)) return json({ success: false, error: "label id is required." }, 400);
+        const row = await env.DB.prepare("SELECT labels FROM inbox WHERE id = ?").bind(id).first();
+        const parts = String(row.labels || "").split(",").filter(Boolean);
+        const has = parts.indexOf(String(lid)) !== -1;
+        let next;
+        if (action === "label" && !has) next = "," + parts.concat([String(lid)]).join(",") + ",";
+        else if (action === "unlabel" && has) next = "," + parts.filter(function (p) { return p !== String(lid); }).join(",") + ",";
+        else return json({ success: true });
+        await env.DB.prepare("UPDATE inbox SET labels = ? WHERE id = ?")
+          .bind(next === "," ? "" : next, id).run();
+        return json({ success: true });
+      }
+      return json({ success: false, error: "Unknown action." }, 400);
     }
 
     // The composer fragment the New message button loads into the overlay.
@@ -2775,6 +2868,19 @@ async function handleInboundEmail(message, env) {
   const irt = parsed.inReplyTo ? String(parsed.inReplyTo) : null;
   const refs = parsed.references ? String(parsed.references) : null;
 
+  // Mailing-list markers: List-Unsubscribe (a mailto: or https: target)
+  // and List-Id — they power the banner and the Unsubscribe button.
+  let listUnsub = null;
+  let listId = null;
+  try {
+    (parsed.headers || []).forEach(function (h) {
+      const k = String(h.key || "").toLowerCase();
+      const v = String(h.value || "").trim();
+      if (k === "list-unsubscribe" && v) listUnsub = v;
+      if (k === "list-id" && v) listId = v.slice(0, 200);
+    });
+  } catch {}
+
   // Latency matters here — this runs while the sender's mail client is
   // waiting on the SMTP hand-off — so the checks ride in ONE batched
   // round trip: the domain check and the thread lookup together. A thread
@@ -2801,9 +2907,9 @@ async function handleInboundEmail(message, env) {
   }
 
   await env.DB.prepare(
-    "INSERT INTO inbox (direction, from_address, from_name, to_address, subject, body, html_body, message_id, in_reply_to, references_hdr, thread_root) " +
-    "VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(from, fromName, to, subject, text, html, mid, irt, refs, root).run();
+    "INSERT INTO inbox (direction, from_address, from_name, to_address, subject, body, html_body, message_id, in_reply_to, references_hdr, thread_root, list_unsub, list_id) " +
+    "VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).bind(from, fromName, to, subject, text, html, mid, irt, refs, root, listUnsub, listId).run();
 }
 
 // Links the attachment files to the archived attempt. Returns false
@@ -4256,41 +4362,52 @@ const THEME_SCRIPT = `<script>
     var c = e.target.closest ? e.target.closest("[data-close-composer]") : null;
     if (c) { e.preventDefault(); closeComposer(); }
   });
-  // The theme toggle also remembers the choice server-side on mailbox
-  // pages, so the Appearance setting and the quick toggle stay in sync.
-  var themeBtn = document.getElementById("theme-toggle");
-  if (themeBtn && document.querySelector(".prefs-ping")) {
-    var _oldToggle = themeBtn.click.bind(themeBtn);
-    themeBtn.addEventListener("click", function () {
-      setTimeout(function () {
-        var mode = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
-        var tok = new URLSearchParams(window.location.search).get("token");
-        fetch("/settings/appearance" + (tok ? "?token=" + encodeURIComponent(tok) : ""), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ theme: mode })
-        }).catch(function () {});
-      }, 50);
-    });
-    void _oldToggle;
-  }
-  // Drawer: the menu button slides the folder list in on small screens;
-  // the backdrop and any nav link close it again.
-  var menuBtn = document.getElementById("menu-btn");
-  var backdrop = document.getElementById("drawer-backdrop");
-  if (menuBtn && backdrop) {
-    menuBtn.addEventListener("click", function () {
-      document.body.classList.toggle("drawer-open");
-    });
-    backdrop.addEventListener("click", function () {
-      document.body.classList.remove("drawer-open");
-    });
-    Array.prototype.forEach.call(document.querySelectorAll(".nav-link"), function (a) {
-      a.addEventListener("click", function () {
+  // Bindings that need the DOM (this script runs in <head>) — collapse,
+  // the theme persistence ping and the mobile drawer all wait for it.
+  document.addEventListener("DOMContentLoaded", function () {
+    // Sidebar collapse: shrink to an icon rail, remember the choice.
+    var colBtn = document.querySelector("[data-sidebar-collapse]");
+    if (colBtn) {
+      try { if (localStorage.getItem("outbox-sidebar-collapsed") === "1") document.body.classList.add("sidebar-collapsed"); } catch {}
+      colBtn.addEventListener("click", function () {
+        var collapsed = document.body.classList.toggle("sidebar-collapsed");
+        try { localStorage.setItem("outbox-sidebar-collapsed", collapsed ? "1" : "0"); } catch {}
+      });
+    }
+    // The theme toggle also remembers the choice server-side on mailbox
+    // pages, so the Appearance setting and the quick toggle stay in sync.
+    var themeBtn = document.getElementById("theme-toggle");
+    if (themeBtn && document.querySelector(".prefs-ping")) {
+      themeBtn.addEventListener("click", function () {
+        setTimeout(function () {
+          var mode = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+          var tok = new URLSearchParams(window.location.search).get("token");
+          fetch("/settings/appearance" + (tok ? "?token=" + encodeURIComponent(tok) : ""), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ theme: mode })
+          }).catch(function () {});
+        }, 50);
+      });
+    }
+    // Drawer: the menu button slides the folder list in on small screens;
+    // the backdrop and any nav link close it again.
+    var menuBtn = document.getElementById("menu-btn");
+    var backdrop = document.getElementById("drawer-backdrop");
+    if (menuBtn && backdrop) {
+      menuBtn.addEventListener("click", function () {
+        document.body.classList.toggle("drawer-open");
+      });
+      backdrop.addEventListener("click", function () {
         document.body.classList.remove("drawer-open");
       });
-    });
-  }
+      Array.prototype.forEach.call(document.querySelectorAll(".nav-link"), function (a) {
+        a.addEventListener("click", function () {
+          document.body.classList.remove("drawer-open");
+        });
+      });
+    }
+  });
   // Row stars sit inside thread links — intercept, flip, and persist
   // without navigating away.
   document.addEventListener("click", function (e) {
@@ -4444,7 +4561,125 @@ const SHARED_CSS = `
     letter-spacing: -0.01em;
   }
   .topbar-brand .brand-icon { width: 26px; height: 26px; border-radius: 8px; }
+  /* The mailbox fills the window edge-to-edge, the way Proton does —
+     no floating card, no wasted margins. */
+  .mail-mode .main { padding: 0; max-width: none; }
+  .mail-mode .content { max-width: none; padding: 0; }
+  .mail-mode .inbox-tabs { padding: 0 18px; margin-bottom: 0; }
+  .mail-mode .inbox-sub { padding: 10px 18px 0; margin: 0; }
+  .mail-mode .inbox-list { border: none; border-radius: 0; border-top: 1px solid var(--border); min-height: calc(100vh - 150px); background: var(--bg); }
+  .mail-mode .thread-row { background: var(--card); border-bottom: 1px solid var(--border); }
+  .mail-mode .thread-row:hover { background: var(--hover); }
+  .mail-mode .open-head, .mail-mode .thread-msgs, .mail-mode .reply-card,
+  .mail-mode .inbox-empty { max-width: 900px; margin-left: auto; margin-right: auto; }
+  .mail-mode .open-head { padding: 16px 18px 0; }
+  .mail-mode .thread-msgs { padding: 0 18px; }
+  .mail-mode .reply-card { margin-bottom: 24px; }
+  .mail-mode .inbox-empty { padding-top: 60px; }
   .topbar-space { flex: 1; }
+  /* Proton reading-pane widgets */
+  .thread-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-soft);
+  }
+  .thread-toolbar-space { flex: 1; }
+  .thread-arrow { display: inline-flex; gap: 6px; margin-left: 4px; }
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 30px;
+    height: 30px;
+    padding: 0 6px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 8px;
+    font: inherit;
+    font-size: 12.5px;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .icon-btn:hover { background: var(--hover); color: var(--fg); }
+  .icon-btn.on, span.icon-btn.on { color: #f5a623; background: transparent; }
+  .mini-select {
+    width: auto;
+    flex: none;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--fg);
+  }
+  .msg-more { position: relative; display: inline-block; }
+  .msg-more summary { list-style: none; cursor: pointer; font-size: 16px; letter-spacing: 1px; }
+  .msg-more summary::-webkit-details-marker { display: none; }
+  .more-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 30;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    min-width: 190px;
+    padding: 4px;
+  }
+  .more-menu button {
+    text-align: left;
+    border: none;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: 13px;
+    padding: 8px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .more-menu button:hover { background: var(--hover); }
+  .ml-banner {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 18px;
+    background: var(--accent-soft);
+    color: var(--fg);
+    font-size: 13px;
+    border-bottom: 1px solid var(--border);
+  }
+  .ml-banner .btn { margin-left: auto; }
+  .msg-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px 0;
+  }
+  .msg-from-line strong { font-size: 13.5px; }
+  .msg-from-line .row-star { width: 18px; height: 18px; vertical-align: middle; }
+  .msg-to-line { font-size: 12px; margin-top: 1px; }
+  .msg-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+  .msg-details {
+    margin: 10px 14px 0;
+    padding: 10px 12px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 12.5px;
+  }
+  .msg-details > div { display: flex; gap: 12px; padding: 2px 0; }
+  .msg-details > div > span:first-child { flex: none; width: 90px; color: var(--muted); font-weight: 600; }
+  .msg-details > div > span:last-child { word-break: break-all; }
   .topbar .theme-toggle, .topbar .logout-btn { width: auto; }
   .menu-btn {
     display: none;
@@ -4968,31 +5203,100 @@ const INBOX_CSS = `
 async function renderMailboxPage(env, token, showLogout, view, threadId) {
   await ensureSchema(env);
   const tokenParam = token ? "?token=" + encodeURIComponent(token) : "";
+  // Function-level scope on purpose: msgCard (defined below, outside the
+  // thread branch) closes over these — block-scoped consts in the thread
+  // branch would be invisible to it.
+  let foldersList = [];
+  let labelsList = [];
+  if (env.DB) {
+    try {
+      const lres = await env.DB.prepare("SELECT * FROM labels ORDER BY kind DESC, name ASC").all();
+      foldersList = (lres.results || []).filter(function (r) { return r.kind === "folder"; });
+      labelsList = (lres.results || []).filter(function (r) { return r.kind === "label"; });
+    } catch {}
+  }
   const extraCss = INBOX_CSS;
   let content = "";
 
   const isoUtc = (t) => String(t || "").slice(0, 19).replace(" ", "T") + "Z";
   const fmtTime = (t) =>
     '<span data-utc="' + isoUtc(t) + '">' + escapeHtml(String(t || "").slice(0, 16)) + " UTC</span>";
+  // One message in a conversation: a From/To header block, the Proton
+  // per-message action row (star, mark unread, delete, move, label, ⋯
+  // menu) and a collapsible details panel.
   const msgCard = function (m) {
-    const label = m.direction === "reply" ? "You" : escapeHtml(m.from_name || m.from_address);
-    const head =
-      '<div class="msg-head"><strong>' + label + "</strong> " +
-      '<span class="muted">' + (m.direction === "reply"
-        ? "replied to " + escapeHtml(m.to_address)
-        : "wrote to " + escapeHtml(m.to_address)) +
-      '</span><span class="msg-when">' + fmtTime(m.created_at) + "</span></div>";
-    const body = m.html_body
+    const isDraft = m.direction === "draft";
+    const label = escapeHtml(m.from_name || m.from_address);
+    const meta =
+      '<div class="msg-meta">' +
+      '<div class="msg-from-line"><strong>' + escapeHtml(m.from_name || "") + '</strong> ' +
+      '<span class="muted">&lt;' + escapeHtml(m.from_address) + '&gt;</span>' +
+      (m.starred ? '<span class="row-star on">' + ICON_STAR + "</span>" : "") +
+      "</div>" +
+      '<div class="msg-to-line muted">to &lt;' + escapeHtml(m.to_address) + '&gt;</div>' +
+      "</div>";
+    const moveSel = '<select class="mini-select" data-msg-move="' + m.id + '" aria-label="Move message">' +
+      '<option value="">Move…</option>' +
+      '<option value="inbox"' + (m.folder === "inbox" ? " selected" : "") + ">Move to inbox</option>" +
+      '<option value="archive">Archive</option>' +
+      '<option value="spam">Move to spam</option>' +
+      '<option value="trash">Move to trash</option>' +
+      (foldersList.map(function (f) {
+        return '<option value="' + f.id + '">' + escapeHtml(f.name) + "</option>";
+      }).join("")) +
+      "</select>";
+    const labelSel = labelsList.length
+      ? '<select class="mini-select" data-msg-label="' + m.id + '" aria-label="Label message">' +
+        '<option value="">Label as…</option>' +
+        labelsList.map(function (l) {
+          const has = ("," + String(m.labels || "") + ",").indexOf("," + l.id + ",") !== -1;
+          return '<option value="' + l.id + '"' + (has ? " data-has=\"1\"" : "") + ">" +
+            (has ? "Remove" : "Apply") + ": " + escapeHtml(l.name) + "</option>";
+        }).join("") +
+        "</select>"
+      : "";
+    const actions = isDraft
+      ? '<button type="button" class="btn ghost small" data-open-draft="' + m.id + '">Continue draft</button>' +
+        '<button type="button" class="btn ghost small" data-draft-delete="' + m.id + '">Delete draft</button>'
+      :
+      '<span class="icon-btn" data-msg-star="' + m.id + '" data-on="' + (m.starred ? 1 : 0) +
+        '" title="Star">' + ICON_STAR + "</span>" +
+      '<button type="button" class="icon-btn" data-msgflag="unread" data-mid="' + m.id +
+        '" title="Mark as unread">' + ICON_INBOX + "</button>" +
+      '<button type="button" class="icon-btn" data-msgflag="delete" data-mid="' + m.id +
+        '" title="Delete">' + ICON_TRASH + "</button>" +
+      moveSel +
+      labelSel +
+      '<details class="msg-more"><summary class="icon-btn" title="More">⋯</summary>' +
+      '<div class="more-menu">' +
+      '<button type="button" data-msgflag="star" data-mid="' + m.id + '">Star</button>' +
+      '<button type="button" data-msgflag="archive" data-mid="' + m.id + '">Archive</button>' +
+      '<button type="button" data-msgflag="spam" data-mid="' + m.id + '">Move to spam</button>' +
+      '<button type="button" data-export="' + m.id + '">Export</button>' +
+      '<button type="button" data-print="' + m.id + '">Print</button>' +
+      '<button type="button" data-details="' + m.id + '">View message details</button>' +
+      '<button type="button" data-headers="' + m.id + '">View headers</button>' +
+      (m.html_body ? '<button type="button" data-viewhtml="' + m.id + '">View HTML</button>' : "") +
+      "</div></details>";
+
+    const bodyHtml = m.html_body
       ? '<iframe class="msg-frame" sandbox="" srcdoc="' + escapeHtml(m.html_body) + '"></iframe>'
       : '<div class="msg-body">' + escapeHtml(m.body || "") + "</div>";
-    const who2 = escapeHtml(m.direction === "in"
-      ? (m.from_name || m.from_address)
-      : (m.to_address || ""));
-    const btn = m.direction === "draft" ? "" :
-      '<button type="button" class="btn ghost small msg-reply-btn" data-mid="' +
-      escapeHtml(m.message_id || "") + '" data-who="' + who2 + '">Reply</button>';
-    return '<div class="msg ' + (m.direction === "reply" ? "msg-reply" : "msg-in") + '">' +
-      head + body + '<div class="msg-foot">' + btn + "</div></div>";
+    const details =
+      '<div class="msg-details" data-details-panel="' + m.id + '" hidden>' +
+      "<div><span>From</span><span>" + escapeHtml((m.from_name || "") + " <" + m.from_address + ">") + "</span></div>" +
+      "<div><span>To</span><span>" + escapeHtml(m.to_address) + "</span></div>" +
+      "<div><span>Subject</span><span>" + escapeHtml(m.subject || "(no subject)") + "</span></div>" +
+      "<div><span>Date</span><span>" + escapeHtml(m.created_at) + " UTC</span></div>" +
+      (m.message_id ? "<div><span>Message-ID</span><span>" + escapeHtml(m.message_id) + "</span></div>" : "") +
+      (m.in_reply_to ? "<div><span>In-Reply-To</span><span>" + escapeHtml(m.in_reply_to) + "</span></div>" : "") +
+      (m.references_hdr ? "<div><span>References</span><span>" + escapeHtml(m.references_hdr) + "</span></div>" : "") +
+      "<div><span>Headers</span><span class='muted'>Stored headers only — Message-ID, threading and date. The raw source is not archived.</span></div>" +
+      "</div>";
+
+    return '<div class="msg ' + (m.direction === "reply" ? "msg-reply" : "msg-in") + '" data-msg-row="' + m.id + '">' +
+      '<div class="msg-top">' + meta + '<div class="msg-actions">' + actions + "</div></div>" +
+      details + bodyHtml + "</div>";
   };
 
   if (threadId && !isNaN(threadId)) {
@@ -5017,47 +5321,108 @@ async function renderMailboxPage(env, token, showLogout, view, threadId) {
         "SELECT value FROM settings WHERE key = 'reply_name'"
       ).first();
 
+      // Proton's prev/next conversation arrows: the thread order of the
+      // inbox, newest first, and where this one sits in it.
+      const order = await env.DB.prepare(
+        "SELECT COALESCE(thread_root, id) AS root, MAX(created_at) AS last_at FROM inbox " +
+        "WHERE direction = 'in' GROUP BY COALESCE(thread_root, id) ORDER BY last_at DESC LIMIT 200"
+      ).all();
+      const roots = (order.results || []).map(function (r) { return Number(r.root); });
+      const idx = roots.indexOf(Number(rootId));
+      const prevId = idx > 0 ? roots[idx - 1] : null;
+      const nextId = idx >= 0 && idx < roots.length - 1 ? roots[idx + 1] : null;
+
       const sender = escapeHtml(
         (inbound.from_name ? inbound.from_name + " " : "") + "<" + inbound.from_address + ">"
       );
       const mailbox = escapeHtml(inbound.to_address);
       const msgHtml = (msgs.results || []).map(msgCard).join("");
-      let labelPick = "";
-      try {
-        const labelsRes = await env.DB.prepare(
-          "SELECT * FROM labels WHERE kind = 'label' ORDER BY name ASC"
-        ).all();
-        const threadLabels = "," + String(inbound.labels || "") + ",";
-        const opts = (labelsRes.results || []).map(function (l) {
-          const has = threadLabels.indexOf("," + l.id + ",") !== -1;
-          return '<option value="' + l.id + '"' + (has ? " data-has=\"1\"" : "") + ">" +
-            (has ? "Remove" : "Apply") + ": " + escapeHtml(l.name) + "</option>";
-        }).join("");
-        if (opts) {
-          labelPick = '<select id="label-pick" aria-label="Apply or remove a label"><option value="">Labels…</option>' + opts + "</select>";
-        }
-      } catch {}
       const isDraft = inbound.direction === "draft";
       const trashed = inbound.folder === "trash";
       const starred = inbound.starred ? 1 : 0;
 
-      const actions = isDraft
+      // Mailing-list banner (Proton shows one with an Unsubscribe button)
+      let mlBanner = "";
+      if (inbound.list_unsub || inbound.list_id) {
+        const listName = inbound.list_id
+          ? escapeHtml(String(inbound.list_id).replace(/[<>]/g, "").split(".").slice(0, 2).join("."))
+          : "";
+        mlBanner =
+          '<div class="ml-banner">' +
+          '<span>' + (listName
+            ? "This message is from the mailing list <strong>" + listName + "</strong>."
+            : "This message is from a mailing list.") + "</span>" +
+          (inbound.list_unsub
+            ? '<button type="button" class="btn small ml-unsubscribe" data-unsub="' +
+              escapeHtml(inbound.list_unsub) + '">Unsubscribe</button>'
+            : "") +
+          "</div>";
+      }
+
+      const moveSel = '<select class="mini-select" data-thread-move="' + inbound.id + '" aria-label="Move conversation">' +
+        '<option value="">Move…</option>' +
+        '<option value="inbox">Move to inbox</option>' +
+        '<option value="archive">Archive</option>' +
+        '<option value="spam">Move to spam</option>' +
+        '<option value="trash">Move to trash</option>' +
+        foldersList.map(function (f) {
+          return '<option value="' + f.id + '">' + escapeHtml(f.name) + "</option>";
+        }).join("") +
+        "</select>";
+      const labelSel = labelsList.length
+        ? '<select class="mini-select" data-thread-label="' + inbound.id + '" aria-label="Label conversation">' +
+          '<option value="">Label as…</option>' +
+          labelsList.map(function (l) {
+            const has = ("," + String(inbound.labels || "") + ",").indexOf("," + l.id + ",") !== -1;
+            return '<option value="' + l.id + '"' + (has ? " data-has=\"1\"" : "") + ">" +
+              (has ? "Remove" : "Apply") + ": " + escapeHtml(l.name) + "</option>";
+          }).join("") +
+          "</select>"
+        : "";
+
+      const toolbar = isDraft
         ? '<button type="button" class="btn small" data-open-draft="' + inbound.id + '">Continue draft</button>' +
           '<button type="button" class="btn ghost small" data-draft-delete="' + inbound.id + '">Delete draft</button>'
-        : '<button type="button" class="star-btn' + (starred ? " on" : "") + '" data-thread="' + inbound.id + '" data-star="' + (starred ? 0 : 1) + '">' + ICON_STAR + "</button>" +
-          (trashed
-            ? '<button type="button" class="btn small" data-flag="inbox" data-thread="' + inbound.id + '">Restore to inbox</button>' +
-              '<button type="button" class="btn ghost small" data-flag="purge" data-thread="' + inbound.id + '">Delete forever</button>'
-            : '<button type="button" class="btn ghost small" data-flag="archive" data-thread="' + inbound.id + '">Archive</button>' +
-              '<button type="button" class="btn ghost small" data-flag="spam" data-thread="' + inbound.id + '">Spam</button>' +
-              '<button type="button" class="btn ghost small" data-flag="trash" data-thread="' + inbound.id + '">Trash</button>') + labelPick;
+        : trashed
+        ? '<button type="button" class="btn small" data-flag="inbox">Restore to inbox</button>' +
+          '<button type="button" class="btn ghost small" data-flag="purge">Delete forever</button>'
+        :
+        '<button type="button" class="icon-btn" data-flag="unread" title="Mark as unread">' + ICON_INBOX + "</button>" +
+        '<button type="button" class="icon-btn" data-flag="trash" title="Delete">' + ICON_TRASH + "</button>" +
+        '<button type="button" class="icon-btn" data-flag="archive" title="Archive">' + ICON_ARCHIVE + "</button>" +
+        '<button type="button" class="icon-btn" data-flag="spam" title="Move to spam">' + ICON_SPAM + "</button>" +
+        moveSel +
+        labelSel +
+        '<button type="button" class="icon-btn" data-flag="snooze" title="Snooze">' + ICON_SETTINGS + "</button>" +
+        '<span class="thread-arrow">' +
+        (prevId ? '<a class="btn ghost small" href="/inbox?thread=' + prevId + tokenParam + '" title="Previous conversation">&uarr;</a>' : '<span class="icon-btn" style="opacity:0.4">' + ICON_SETTINGS.replace('stroke-width="2"', 'stroke-width="2" opacity="0.4"') + "</span>") +
+        (nextId ? '<a class="btn ghost small" href="/inbox?thread=' + nextId + tokenParam + '" title="Next conversation">&darr;</a>' : "") +
+        "</span>";
+
+      const serialized = (msgs.results || []).map(function (m) {
+        return {
+          id: m.id,
+          from_name: m.from_name || "",
+          from_address: m.from_address || "",
+          to_address: m.to_address || "",
+          subject: m.subject || "",
+          body: m.body || "",
+          html_body: m.html_body || "",
+          created_at: m.created_at || "",
+          message_id: m.message_id || "",
+          in_reply_to: m.in_reply_to || "",
+          references_hdr: m.references_hdr || "",
+        };
+      });
 
       content =
-        '<div class="open-head">' +
-        '<div class="open-head-row">' +
+        mlBanner +
+        '<div class="thread-toolbar">' +
         '<a class="btn ghost small" href="/inbox' + tokenParam + '">&larr; Inbox</a>' +
-        actions +
+        '<span class="thread-toolbar-space"></span>' +
+        toolbar +
         "</div>" +
+        '<div class="open-head">' +
         "<h1>" + escapeHtml(inbound.subject || "(no subject)") + "</h1>" +
         '<p class="sub">' + (isDraft
           ? "Draft"
@@ -5077,11 +5442,112 @@ async function renderMailboxPage(env, token, showLogout, view, threadId) {
         '<div class="status" id="reply-status"></div>' +
         "</form></div>"
           : "") +
+        '<script>window.__THREAD = ' + JSON.stringify({
+          thread: inbound.id,
+          root: rootId,
+          token: token,
+          messages: serialized,
+        }).replace(/</g, "\\u003c") + ';</scr' + 'ipt>' +
         "<script>(function () {" +
-        'var thread = ' + JSON.stringify(inbound.id) + ";" +
-        'var token = ' + JSON.stringify(token) + ";" +
-        'function post(url, payload) { return fetch(url + (token ? \'?token=\' + encodeURIComponent(token) : \'\'), { method: \'POST\', headers: { \'Content-Type\': \'application/json\' }, body: JSON.stringify(payload) }).then(function (r) { return r.json(); }); }' +
-        'function setStatus(el, msg, kind) { el.textContent = msg; el.className = \'status \' + (kind || \'\'); }' +
+        'var T = window.__THREAD || { messages: [] };' +
+        'function tokenQ() { var t = new URLSearchParams(window.location.search).get("token"); return t ? "?token=" + encodeURIComponent(t) : ""; }' +
+        'function post(url, payload) { return fetch(url + tokenQ(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }).then(function (r) { return r.json(); }); }' +
+        'function setStatus(el, msg, kind) { if (!el) return; el.textContent = msg; el.className = "status " + (kind || ""); }' +
+        // thread-level flags (toolbar)
+        'document.querySelectorAll(".thread-toolbar [data-flag]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        "b.disabled = true;" +
+        "post('/inbox/flag', { thread: T.thread, action: b.getAttribute('data-flag') }).then(function (d) {" +
+        "if (d && d.success) { window.location.href = '/inbox' + tokenQ(); }" +
+        "else { b.disabled = false; }" +
+        "}); }); });" +
+        // thread move / label selects
+        'var tmove = document.querySelector("[data-thread-move]");' +
+        "if (tmove) tmove.addEventListener('change', function () {" +
+        "if (!tmove.value) return;" +
+        "post('/inbox/flag', { thread: T.thread, action: isNaN(parseInt(tmove.value, 10)) ? tmove.value : 'folder', folder: tmove.value }).then(function () { location.reload(); });" +
+        "});" +
+        'var tlabel = document.querySelector("[data-thread-label]");' +
+        "if (tlabel) tlabel.addEventListener('change', function () {" +
+        "if (!tlabel.value) return;" +
+        "var opt = tlabel.options[tlabel.selectedIndex];" +
+        "post('/inbox/flag', { thread: T.thread, action: opt.getAttribute('data-has') ? 'unlabel' : 'label', label: tlabel.value }).then(function () { location.reload(); });" +
+        "});" +
+        // per-message flags (reading pane widgets)
+        'document.querySelectorAll("[data-msgflag]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        "e_stop(b);" +
+        "post('/inbox/msgflag', { id: b.getAttribute('data-mid'), action: b.getAttribute('data-msgflag') }).then(function (d) {" +
+        "if (d && d.success) { location.reload(); } else { b.disabled = false; }" +
+        "}); });" +
+        "function e_stop(b) { b.disabled = true; }" +
+        "});" +
+        'document.querySelectorAll("[data-msg-star]").forEach(function (s) {' +
+        "s.addEventListener('click', function () {" +
+        "post('/inbox/msgflag', { id: s.getAttribute('data-msg-star'), action: s.getAttribute('data-on') === '1' ? 'unstar' : 'star' }).then(function () { s.classList.toggle('on'); s.setAttribute('data-on', s.getAttribute('data-on') === '1' ? '0' : '1'); });" +
+        "}); });" +
+        'document.querySelectorAll("[data-msg-move]").forEach(function (sel) {' +
+        "sel.addEventListener('change', function () {" +
+        "if (!sel.value) return;" +
+        "post('/inbox/msgflag', { id: sel.getAttribute('data-msg-move'), action: isNaN(parseInt(sel.value, 10)) ? sel.value : 'folder', folder: sel.value }).then(function () { location.reload(); });" +
+        "}); });" +
+        'document.querySelectorAll("[data-msg-label]").forEach(function (sel) {' +
+        "sel.addEventListener('change', function () {" +
+        "if (!sel.value) return;" +
+        "var opt = sel.options[sel.selectedIndex];" +
+        "post('/inbox/msgflag', { id: sel.getAttribute('data-msg-label'), action: opt.getAttribute('data-has') ? 'unlabel' : 'label', label: sel.value }).then(function () { location.reload(); });" +
+        "}); });" +
+        // 3-dot menu: export / print / details / headers / view html
+        'function findMsg(id) { return T.messages.filter(function (m) { return String(m.id) === String(id); })[0]; }' +
+        'document.querySelectorAll("[data-export]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        'var m = findMsg(b.getAttribute("data-export")); if (!m) return;' +
+        'var text = "From: " + (m.from_name ? m.from_name + " <" + m.from_address + ">" : m.from_address) + "\\r\\n" +' +
+        '"To: " + m.to_address + "\\r\\n" + "Subject: " + m.subject + "\\r\\n" + "Date: " + m.created_at + " UTC\\r\\n" +' +
+        '(m.message_id ? "Message-ID: " + m.message_id + "\\r\\n" : "") + "\\r\\n" + m.body;' +
+        'var blob = new Blob([text], { type: "text/plain" });' +
+        'var a = document.createElement("a"); a.href = URL.createObjectURL(blob);' +
+        'a.download = "message-" + m.id + ".txt"; a.click();' +
+        "}); });" +
+        'document.querySelectorAll("[data-print]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        'var m = findMsg(b.getAttribute("data-print")); if (!m) return;' +
+        'var w = window.open("", "_blank", "width=720,height=800");' +
+        'if (!w) return;' +
+        'w.document.write("<pre style=\\"font-family:inherit;white-space:pre-wrap\\"><b>" + (m.subject || "(no subject)") + "</b>\\n\\n" +' +
+        '"From: " + (m.from_name ? m.from_name + " <" + m.from_address + ">" : m.from_address) + "\\n" + "To: " + m.to_address + "\\n\\n" + (m.body || "") + "</pre>");' +
+        'w.document.close(); w.focus(); w.print();' +
+        "}); });" +
+        'document.querySelectorAll("[data-details]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        'var p = document.querySelector("[data-details-panel=\\"' + '" + b.getAttribute("data-details") + "\\"]");' +
+        'if (p) p.hidden = !p.hidden;' +
+        "}); });" +
+        'document.querySelectorAll("[data-headers]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        'var p = document.querySelector("[data-details-panel=\\"' + '" + b.getAttribute("data-headers") + "\\"]");' +
+        'if (p) { p.hidden = false; }' +
+        "}); });" +
+        'document.querySelectorAll("[data-viewhtml]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        'var m = findMsg(b.getAttribute("data-viewhtml")); if (!m) return;' +
+        'var row = document.querySelector("[data-msg-row=\\"' + '" + m.id + "\\"]");' +
+        'if (!row) return;' +
+        'var frame = row.querySelector(".msg-frame");' +
+        'var text = row.querySelector(".msg-body");' +
+        "if (frame) { frame.outerHTML = '<div class=\"msg-body\">' + (m.body || \"\").replace(/[<>&]/g, function (c) { return { \"<\": \"&lt;\", \">\": \"&gt;\", \"&\": \"&amp;\" }[c]; }) + \"</div>\"; }" +
+        "else if (text) { text.outerHTML = '<iframe class=\"msg-frame\" sandbox=\"\" srcdoc=\"' + m.html_body.replace(/\"/g, \"&quot;\") + '\"></iframe>'; }" +
+        "}); });" +
+        // mailing-list unsubscribe
+        'document.querySelectorAll("[data-unsub]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        'var v = b.getAttribute("data-unsub") || "";' +
+        'var mail = /<mailto:([^>]+)>/.exec(v) || /(^mailto:[^,>\\s]+)/.exec(v);' +
+        'var http = /<https?:\\/\\/[^>]+>/.exec(v) || /(^https?:\\/\\/[^,>\\s]+)/.exec(v);' +
+        "if (mail) { window.location.href = mail[1].indexOf(\"mailto:\") === 0 ? mail[1] : \"mailto:\" + mail[1]; }" +
+        "else if (http) { window.open(http[0], \"_blank\"); }" +
+        "}); });" +
+        // reply form (unchanged behavior)
         'var form = document.getElementById("reply-form");' +
         'var status = document.getElementById("reply-status");' +
         'if (form) form.addEventListener("submit", function (e) {' +
@@ -5090,33 +5556,10 @@ async function renderMailboxPage(env, token, showLogout, view, threadId) {
         'var body = document.getElementById("reply-body").value;' +
         'if (!body.trim()) { setStatus(status, \'Write a reply first.\', \'error\'); return; }' +
         'var btn = form.querySelector("button[type=submit]"); btn.disabled = true;' +
-        "post('/inbox/reply', { thread: thread, name: name, body: body, reply_to: (window.replyTarget && window.replyTarget.mid) || '' }).then(function (d) {" +
+        "post('/inbox/reply', { thread: T.thread, name: name, body: body, reply_to: (window.replyTarget && window.replyTarget.mid) || '' }).then(function (d) {" +
         "if (d && d.success) { setStatus(status, 'Reply sent — it is in the thread below. Reloading…', 'ok'); setTimeout(function () { location.reload(); }, 900); }" +
         'else { setStatus(status, (d && d.error) || \'Could not send the reply.\', \'error\'); btn.disabled = false; }' +
         '}).catch(function (err) { setStatus(status, \'Network error: \' + err, \'error\'); btn.disabled = false; });' +
-        "});" +
-        'document.querySelectorAll("[data-flag]").forEach(function (b) {' +
-        "b.addEventListener('click', function () {" +
-        "b.disabled = true;" +
-        "post('/inbox/flag', { thread: thread, action: b.getAttribute('data-flag') }).then(function (d) {" +
-        "if (d && d.success) { window.location.href = '/inbox' + (token ? '?token=' + encodeURIComponent(token) : ''); }" +
-        'else { setStatus(status, (d && d.error) || \'Could not do that.\', \'error\'); b.disabled = false; }' +
-        "}); }); });" +
-        'document.querySelectorAll(".star-btn").forEach(function (b) {' +
-        "b.addEventListener('click', function () {" +
-        "post('/inbox/flag', { thread: thread, action: b.getAttribute('data-star') === '1' ? 'star' : 'unstar' }).then(function () {" +
-        "b.classList.toggle('on'); b.setAttribute('data-star', b.getAttribute('data-star') === '1' ? '0' : '1');" +
-        "}); }); });" +
-        'document.querySelectorAll("[data-draft-delete]").forEach(function (b) {' +
-        "b.addEventListener('click', function () {" +
-        "if (!window.confirm('Delete this draft?')) return;" +
-        "post('/inbox/draft/delete', { id: b.getAttribute('data-draft-delete') }).then(function () { window.location.href = '/inbox?box=drafts' + (token ? '&token=' + encodeURIComponent(token) : ''); });" +
-        "}); });" +
-        'var pick = document.getElementById("label-pick");' +
-        "if (pick) pick.addEventListener(\"change\", function () {" +
-        "if (!pick.value) return;" +
-        "var opt = pick.options[pick.selectedIndex];" +
-        "post(\"/inbox/flag\", { thread: thread, action: opt.getAttribute(\"data-has\") ? \"unlabel\" : \"label\", label: pick.value }).then(function () { location.reload(); });" +
         "});" +
         'document.querySelectorAll(".msg-reply-btn").forEach(function (b) {' +
         "b.addEventListener('click', function () {" +
@@ -5127,13 +5570,18 @@ async function renderMailboxPage(env, token, showLogout, view, threadId) {
         "if (ta) { ta.focus(); ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); }" +
         "});" +
         "});" +
+        'document.querySelectorAll("[data-draft-delete]").forEach(function (b) {' +
+        "b.addEventListener('click', function () {" +
+        "if (!window.confirm('Delete this draft?')) return;" +
+        "post('/inbox/draft/delete', { id: b.getAttribute('data-draft-delete') }).then(function () { window.location.href = '/inbox?box=drafts' + tokenQ(); });" +
+        "}); });" +
         "})();</scr" + "ipt>";
     }
   } else {
     // ----- list views -----
     const boxNames = {
       inbox: "Inbox", starred: "Starred", drafts: "Drafts",
-      archive: "Archive", spam: "Spam", trash: "Trash",
+      archive: "Archive", spam: "Spam", trash: "Trash", snoozed: "Snoozed",
     };
     const where = view === "inbox"
       ? "i.direction = 'in' AND i.folder = 'inbox'"
@@ -5141,8 +5589,10 @@ async function renderMailboxPage(env, token, showLogout, view, threadId) {
         ? "i.starred = 1 AND i.folder <> 'trash' AND i.direction <> 'draft'"
         : view === "drafts"
           ? "i.direction = 'draft'"
-          : view === "archive" || view === "spam" || view === "trash"
+          : view === "archive" || view === "spam" || view === "trash" || view === "snoozed"
             ? "i.direction = 'in' AND i.folder = '" + view + "'"
+            : view === "snoozed"
+              ? "i.direction = 'in' AND i.folder = 'snoozed'"
             : view.indexOf("folder:") === 0
               ? "i.direction = 'in' AND i.folder = '" + parseInt(view.slice(7), 10) + "'"
               : view.indexOf("label:") === 0
@@ -5178,7 +5628,7 @@ async function renderMailboxPage(env, token, showLogout, view, threadId) {
         "</a>";
     }).join("");
 
-    const tabs = ["inbox", "starred", "drafts", "archive", "spam", "trash"].map(function (b) {
+    const tabs = ["inbox", "starred", "drafts", "archive", "spam", "trash", "snoozed"].map(function (b) {
       const active = view === b;
       return '<a class="inbox-tab' + (active ? " active" : "") + '" href="/inbox?box=' + b +
         (token ? "&token=" + encodeURIComponent(token) : "") + '">' + (boxNames[b] || b) + "</a>";
@@ -5856,7 +6306,7 @@ function renderShell(o) {
     <div class="brand">
       <span class="brand-icon">${ICON_BRAND}</span>
       <span>Outbox</span>
-      ${o.mailboxMode ? '<button type="button" class="side-collapse" data-sidebar-collapse aria-label="Collapse or expand the sidebar" title="Collapse sidebar">${ICON_COLLAPSE}</button>' : ""}
+      ${o.mailboxMode ? '<button type="button" class="side-collapse" data-sidebar-collapse aria-label="Collapse or expand the sidebar" title="Collapse sidebar">' + ICON_COLLAPSE + "</button>" : ""}
     </div>
     ${o.mailboxMode ? '<button type="button" class="new-msg-btn" data-open-composer>' + ICON_COMPOSE + "<span>New message</span></button>" : ""}
     <nav class="nav">${nav}</nav>
@@ -5864,7 +6314,7 @@ function renderShell(o) {
       ${foot}
     </div>
   </aside>
-  <div class="main-col">
+  <div class="main-col${o.mailboxMode ? " mail-mode" : ""}">
     <header class="topbar">
       <button type="button" class="menu-btn" id="menu-btn" aria-label="Open the navigation menu">${ICON_MENU}</button>
       <span class="topbar-brand"><span class="brand-icon">${ICON_BRAND}</span><span>Outbox</span></span>
