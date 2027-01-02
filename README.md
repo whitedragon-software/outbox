@@ -3,12 +3,13 @@
 A single-file Cloudflare Worker that sends email through Resend from your own
 domains: a compose form (To, CC and BCC) with live HTML preview and file
 attachments of any type, a complete send history in Neon Postgres with
-rendered previews, receiving — incoming mail for your domains lands in an
-inbox and replies stay in the same thread — and a ProtonMail-style
-layout: a slim top bar (menu, brand, theme, log out), a folder sidebar
-that becomes a slide-in drawer on phones, and Inbox/Trash as category
-tabs with live counts. (The color theme itself is the 0.15.1 one,
-unchanged.) all in a ProtonMail-style
+rendered previews, and a complete mailbox — receiving (incoming mail for
+your domains lands in an inbox), replies that stay in the same thread,
+starred mail, drafts, archive, spam, trash, custom folders and labels,
+and a Settings hub for appearance, time and domains. The layout follows
+ProtonMail and Outlook: land on the Inbox, write with a floating New
+message composer, pick folders from the sidebar, adjust everything under
+the gear in the top bar. all in a ProtonMail-style
 interface with a dark sidebar, purple accents and the Inter typeface.
 and downloadable attachments, whole-archive search, one-click CSV export and
 import, an Automation tab — mailing lists plus scheduled sends ("every
@@ -175,6 +176,15 @@ browsers where cookies get wiped.
 | `POST /inbox/reply` | Reply within a thread: `{"thread":id,"name":"Your name","body":"…"}` — threading headers set, signature appended. |
 | `POST /inbox/remove` | Move a whole thread to the trash: `{"thread":id}`. |
 | `POST /inbox/restore` | Restore a trashed thread: `{"thread":id}`. |
+| `POST /inbox/flag` | Thread-wide flags: `{"thread":id,"action":"star"\|"unstar"\|"archive"\|"spam"\|"trash"\|"inbox"\|"purge"\|"label"\|"unlabel","label":id}`. |
+| `POST /inbox/draft` | Save a draft: `{"id"?,"to","subject","body"}` — an existing `id` updates it. |
+| `POST /inbox/draft/delete` | Delete a draft: `{"id":id}`. |
+| `GET /compose/modal` | The composer fragment the New message button loads. |
+| `GET /settings` | The settings hub; `?s=appearance\|time\|domains\|labels` picks the section. |
+| `POST /settings/appearance` | Save theme + accent: `{"theme":"dark","accent":"teal"}`. |
+| `POST /settings/prefs` | Save time format + timezone: `{"time_format":"12h","display_timezone":"Asia/Shanghai"}`. |
+| `POST /settings/labels/create` | Create a folder or label: `{"name","color","kind":"folder"\|"label"}`. |
+| `POST /settings/labels/remove` | Delete one and un-tag its mail: `{"id":id}`. |
 | `POST /inbox/purge` | Delete a trashed thread forever: `{"thread":id}`. |
 | `GET /inbox/export` | CSV of every received message and reply, trashed ones included (a folder column marks where each lives). |
 | `POST /settings/signature` | Save the signature template (`""` restores the default). |
@@ -397,7 +407,7 @@ round-trip, so old exports still import cleanly.
 
 ---
 
-## Receiving (new in 0.15.0)
+## Receiving (new in 0.15.0, faster in 0.15.1)
 
 Outbox takes incoming mail for your domains and threads it for replying.
 
@@ -561,6 +571,21 @@ mirrors the compose rules: recipient format and caps, sender domain
 against the stored list, Reply-To format, weekday 0–6, month-day 1–28,
 `HH:MM` 24-hour time, and the timezone checked through `Intl` itself.
 
+**Folders, labels and stars.** Every conversation carries a star
+toggle and folder moves (Archive, Spam, Trash, back to Inbox) applied
+thread-wide, stored on the inbox rows; the sidebar's folder views and
+the Starred view are filtered queries over those flags. Custom folders
+and labels live in a labels table — folders act as destinations (the
+message's folder column holds the folder's id), labels ride on the
+message as a comma-separated id list with boundary commas, so filtering
+is a plain indexed lookup. Deleting a label rewrites the lists of every
+message that carried it.
+
+**Drafts.** Saving from the composer stores a `direction = 'draft'` row
+in the inbox (recipient, subject, body); the Drafts view opens it back
+into the composer pre-filled, and a successful send removes the draft —
+the delivered message lives in the normal sent archive.
+
 **Receiving.** The Worker exports an `email()` handler that Cloudflare
 Email Routing invokes for every inbound message. The raw MIME arrives as
 a stream, is parsed by postal-mime (vendored into the file, wrapped in
@@ -646,26 +671,58 @@ no script block: its auto-submit is one inline `onchange` attribute.
 
 ---
 
-## The layout
+## The mailbox (new in 0.16.0)
 
-The shell follows the mail-client arrangement ProtonMail uses. A slim
-top bar runs across every page: on phones it holds the menu button, the
-Outbox brand, the theme toggle and Log out; on desktop the same bar keeps
-the brand and the theme/log-out controls while the folder list sits in
-the sidebar. The sidebar lists the folders — Compose, Inbox, Sent,
-Automation, Usage, Domains — with your sending domains and the delivery
-credit at the bottom. Up to 860 px the sidebar hides and slides in as a
-drawer over a dimmed backdrop (the menu button opens it; a folder tap or
-the backdrop closes it). Inside the Inbox, the Inbox/Trash tabs render as
-a category strip with live counts — unread on the Inbox tab, deleted
-threads on the Trash tab — and the Export CSV button sits at the right
-end of the same strip. The strip scrolls sideways on narrow screens.
+Outbox opens into the **Inbox** — the message list first, writing second,
+exactly like a real mail client.
+
+**The sidebar** carries the Outbox name with a purple **New message**
+button right under it, then the folders: **Inbox** (unread badge),
+**Starred**, **Drafts** (count), **Sent**, **Archive**, **Spam** and
+**Trash**, then any custom **Folders** and **Labels** you create in
+Settings, then Automation. Your domains and the delivery credit sit at
+the bottom.
+
+**The top bar** holds the folder-drawer button on small screens and, on
+the right, the **Settings gear**, the theme toggle and Log out.
+
+**New message** opens a floating composer window over the mailbox (the
+way ProtonMail and Outlook write mail): To, Subject, the message,
+attachments — Send delivers through Resend with your signature and
+attachment rules intact; **Save draft** keeps it in the Drafts folder to
+finish later. The full-page composer still exists at `/compose` for
+direct links.
+
+**A conversation** opens in place of the old list: every message carries
+a Reply button (the threading headers point at that exact message), plus
+thread-wide actions — star, archive, spam, trash — and the label picker.
+
+## Settings (new in 0.16.0)
+
+The gear in the top bar opens a Proton-style settings hub with a section
+list on the left:
+
+- **Appearance** — theme (System / Light / Dark) and an accent palette
+  (Purple / Indigo / Teal / Rose). Both apply everywhere immediately;
+  the top-bar theme toggle stays in sync with the setting.
+- **Language & time** — 12/24-hour time format and a display timezone;
+  mailbox timestamps convert in your browser (the archive itself stays
+  UTC). The interface language is English for now.
+- **Domain names** — the sending-domain list (formerly its own page;
+  the old `/domains` links keep working). Each domain still needs to be
+  verified in Resend before mail delivers.
+- **Folders & labels** — create color-coded folders and labels; they
+  appear in the sidebar immediately. Labels tag conversations without
+  moving them; folders move them out of the inbox. Deleting a label
+  un-tags everything it touched.
+- **Dashboard ↗** — the usage meter lives at `/usage`, as always.
 
 ## Quick test checklist
 
-1. Fresh deploy: the compose page points you to `/domains`; add a domain
-   there, and the hint under "From address" reads `noreply@<that domain>`
-   and updates as you type.
+1. Fresh deploy: you land in the **Inbox**. Open Settings → Domain names
+   (gear in the top bar), add a domain, then use **New message** — the
+   hint under "From address" on the full-page composer reads
+   `noreply@<that domain>` and updates as you type.
 2. Send a test email: green confirmation with a Resend ID.
 3. `/sent`: the message is there, newest first; click it — from, to,
    subject and full body render; delivery status appears after a usage sync.
@@ -830,6 +887,8 @@ end of the same strip. The strip scrolls sideways on narrow screens.
   Every extension is accepted, but types on Resend's sending blocklist
   (`.js` among them) travel as a zip with the original inside — the
   substitution is reported in the response and on `/sent`, not optional.
+- The interface language is English; the Language & time section covers
+  time format and timezone only, for now.
 - Inbound attachments are not stored yet: the parsed body (text and HTML)
   is kept, the attachments ride through parsing but are not archived, and
   download links do not exist for received mail.
