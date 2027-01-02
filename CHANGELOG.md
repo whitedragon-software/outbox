@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.16.0
+
+### Added
+- **Outbox is a full mailbox now, not a plain sender.** Landing on the
+  Worker opens the **Inbox** directly; the composer is no longer a page
+  but a **New message button** (prominently under the Outbox name at the
+  top of the sidebar) that floats a Proton-style composer window over
+  the mailbox. The full-page composer remains at `/compose` for direct
+  links and API-style use.
+- **The Proton/Outlook folder rail.** The sidebar lists Inbox (with the
+  unread badge), **Starred, Drafts, Sent, Archive, Spam and Trash**, then
+  your own **Folders** and **Labels** sections, then Automation. The
+  top-right carries a **Settings gear**; the theme toggle and Log out
+  live in the top bar next to it.
+- **Star, archive and spam.** Every thread gets a star toggle (in the
+  list and in the conversation) and one-tap moves to Archive, Spam or
+  Trash — all thread-wide, all reflected in the matching folder views.
+- **Drafts.** The composer's Save draft stores the message (recipient,
+  subject, body) in the Drafts folder; drafts open back into the
+  composer pre-filled, send like normal mail, and clean themselves up
+  afterwards. Sending a draft delivers it through the normal /send path
+  with signatures and attachments intact.
+- **Folders and labels.** Create custom folders and color-coded labels
+  in Settings → Folders & labels; they appear in the sidebar (folders as
+  destinations, labels as colored dots) and mail can be moved into a
+  folder or tagged with a label from the conversation view. The sidebar
+  entries filter the mailbox; deleting a label cleanly un-tags everything
+  it touched.
+- **Settings** (`/settings`, gear in the top bar) with Proton-style
+  sections:
+  - **Appearance** — theme (System / Light / Dark) and an accent palette
+    (Purple / Indigo / Teal / Rose); both apply to every page immediately
+    and persist. The top-bar theme toggle stays in sync.
+  - **Language & time** — 12/24-hour time format and a display timezone
+    (mailbox timestamps convert in the browser; the archive stays UTC).
+    The interface language is English for now.
+  - **Domain names** — the sending-domain list moved here from its old
+    page (the old `/domains` routes keep working).
+  - **Folders & labels** — the management described above.
+  - The Usage dashboard remains at `/usage`, linked from the settings
+    section list. Automation keeps its own sidebar entry.
+- **A redesigned login page**: a brand panel with the product story next
+  to the password card, stacking to a single column on phones.
+
+### Changed
+- The old Compose/Domains/Usage top navigation is gone — folders first,
+  tools in Settings. `GET /` no longer shows the composer; it is the
+  mailbox. Composer-to-send, `/send`, `/inbox`, search, CSV exports, the
+  Automation engine and every 0.15.x route keep working unchanged.
+
+### Verified
+- The integration suite grew to **203 checks**: mailbox landing, the
+  folder rail, star/archive/spam moves, drafts end-to-end (save → list →
+  prefill → send → cleanup), folders & labels CRUD plus assignment and
+  filtering, the composer modal (send path, draft prefill, caps), the
+  settings sections and persistence (theme + accent rendered
+  server-side), and everything from 0.15.x.
+
 ## 0.15.2
 
 ### Changed
